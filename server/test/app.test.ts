@@ -1,0 +1,744 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/app.js";
+import { AgentEngine } from "../src/agent/engine.js";
+import { InMemoryMemoryStore } from "../src/agent/memory-store.js";
+import { InMemoryPersonalDataStore } from "../src/agent/personal-data-store.js";
+import { InMemoryAgentTaskStore } from "../src/agent/store.js";
+import { artifactDirectory, createAgentToolRegistry } from "../src/agent/tools.js";
+import type { AgentAI, AgentPlan, ToolDescriptor } from "../src/agent/types.js";
+import { GeminiService, GeminiServiceError, type GeminiProvider } from "../src/gemini-service.js";
+import { OllamaService } from "../src/ollama-service.js";
+
+class FixtureAgentAI implements AgentAI {
+  async planTask(_request: string, _tools: ToolDescriptor[]): Promise<AgentPlan> {
+    return {
+      title: "Calculate estimate",
+      steps: [{ id: "calculate-total", title: "Calculate the total", toolId: "calculate", input: { expression: "3 * 150" } }]
+    };
+  }
+
+  async generateTaskResponse(_request: string, results: Array<{ result: unknown }>) {
+    return { reply: `Completed using ${results.length} verified result.`, interactionId: "fixture-interaction" };
+  }
+
+  async generateArtifactContent() {
+    return "Fixture artifact content.";
+  }
+}
+
+type TestSavedMemory = {
+  id: string;
+  content: string;
+  kind: "preference" | "project" | "conversation_summary" | "task_summary" | "context";
+};
+
+async function withServer(
+  geminiService: GeminiProvider,
+  run: (baseUrl: string) => Promise<void>,
+  agentEngine?: AgentEngine,
+  personalDataStore?: InMemoryPersonalDataStore,
+  memoryStore = new InMemoryMemoryStore(),
+  ollamaService?: GeminiProvider
+) {
+  const app = createApp(geminiService, agentEngine, personalDataStore, memoryStore, ollamaService);
+  const server = app.listen(0);
+  await once(server, "listening");
+  const address = server.address();
+  assert(address && typeof address !== "string");
+
+  try {
+    await run(`http://127.0.0.1:${address.port}`);
+  } finally {
+    server.close();
+    await once(server, "close");
+    memoryStore.close();
+  }
+}
+
+test("empty chat input is rejected before the Gemini service is called", async () => {
+  let serviceCalled = false;
+  const geminiService: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      serviceCalled = true;
+      throw new Error("Gemini must not be called for invalid input");
+    }
+  };
+  await withServer(geminiService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "test-session", message: "   " })
+    });
+    const payload = await response.json() as { error: { code: string } };
+
+    assert.equal(response.status, 400);
+    assert.equal(payload.error.code, "INVALID_CHAT_REQUEST");
+    assert.equal(serviceCalled, false);
+  });
+});
+
+test("missing Gemini configuration is reported as unavailable", async () => {
+  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "gemini" })
+    });
+    const payload = await response.json() as { error: { code: string } };
+
+    assert.equal(response.status, 503);
+    assert.equal(payload.error.code, "GEMINI_NOT_CONFIGURED");
+  });
+});
+
+test("Gemini rate limits are returned as an explicit retryable API error", async () => {
+  const geminiService: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      throw new GeminiServiceError(
+        "GEMINI_RATE_LIMITED",
+        "Gemini is rate limiting requests. Please wait a moment and try again.",
+        429
+      );
+    }
+  };
+  await withServer(geminiService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "gemini" })
+    });
+    const payload = await response.json() as { error: { code: string } };
+
+    assert.equal(response.status, 429);
+    assert.equal(payload.error.code, "GEMINI_RATE_LIMITED");
+  });
+});
+
+test("Ollama is the default and remains usable when Gemini quota is exhausted without provider fallback", async () => {
+  let geminiCalls = 0;
+  let ollamaCalls = 0;
+  let receivedOllamaMessages: Array<{ role: string; content: string }> = [];
+  const geminiService: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      geminiCalls += 1;
+      throw new GeminiServiceError("GEMINI_RATE_LIMITED", "Gemini quota exhausted.", 429);
+    }
+  };
+  const ollamaService = new OllamaService("http://127.0.0.1:11434", "mock-ollama", async (_input, init) => {
+    ollamaCalls += 1;
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ role: string; content: string }> };
+    receivedOllamaMessages = body.messages;
+    assert.equal(body.model, "mock-ollama");
+    return new Response(JSON.stringify({ message: { content: `Local response to ${body.messages.at(-1)?.content}` } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  });
+  ollamaService.isAvailable = async () => true;
+
+  await withServer(geminiService, async (baseUrl) => {
+    const localResponse = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "provider-session",
+        message: "Hello",
+        conversationHistory: [{ role: "user", content: "Remember that I like concise answers." }]
+      })
+    });
+    const localPayload = await localResponse.json() as { provider: string; reply: string };
+    assert.equal(localResponse.status, 200);
+    assert.equal(localPayload.provider, "ollama");
+    assert.match(localPayload.reply, /Local response/);
+    assert.equal(geminiCalls, 0);
+    assert.ok(receivedOllamaMessages.some((message) => message.content.includes("concise answers")));
+
+    const explicitGeminiResponse = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "provider-session", message: "Use Gemini", provider: "gemini" })
+    });
+    assert.equal(explicitGeminiResponse.status, 429);
+    assert.equal(geminiCalls, 1);
+    assert.equal(ollamaCalls, 1);
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("explicit Gemini selection routes to Gemini", async () => {
+  let geminiCalls = 0;
+  let ollamaCalls = 0;
+  const geminiService: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      geminiCalls += 1;
+      return { reply: "Gemini response", interactionId: "gemini-interaction" };
+    }
+  };
+  const ollamaService: GeminiProvider = {
+    model: "llama3.2:3b",
+    configured: true,
+    async generateReply() {
+      ollamaCalls += 1;
+      return { reply: "Ollama response", interactionId: "ollama-interaction" };
+    }
+  };
+
+  await withServer(geminiService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "provider-session", message: "Use Gemini", provider: "gemini" })
+    });
+    const payload = await response.json() as { provider: string; reply: string };
+
+    assert.equal(response.status, 200);
+    assert.equal(payload.provider, "gemini");
+    assert.equal(payload.reply, "Gemini response");
+    assert.equal(geminiCalls, 1);
+    assert.equal(ollamaCalls, 0);
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("Ollama connection failures do not trigger Gemini requests", async () => {
+  let geminiCalls = 0;
+  const geminiService: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      geminiCalls += 1;
+      return { reply: "Unexpected Gemini response", interactionId: "gemini-interaction" };
+    }
+  };
+  const ollamaService = new OllamaService("http://localhost:11434", "llama3.2:3b", async () => {
+    throw new TypeError("fetch failed");
+  });
+
+  await withServer(geminiService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "provider-session", message: "Hello", provider: "ollama" })
+    });
+    const payload = await response.json() as { error: { code: string } };
+
+    assert.equal(response.status, 503);
+    assert.equal(payload.error.code, "OLLAMA_UNAVAILABLE");
+    assert.equal(geminiCalls, 0);
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("agent task API returns persisted execution state and scopes task lists to the session", async () => {
+  const ai = new FixtureAgentAI();
+  const engine = new AgentEngine(ai, createAgentToolRegistry(ai), new InMemoryAgentTaskStore());
+  const personalDataStore = new InMemoryPersonalDataStore();
+  await personalDataStore.createTask("first-session", "Prepare launch notes", undefined, new Date().toISOString());
+  await personalDataStore.createReminder(
+    "first-session",
+    "Check the report",
+    undefined,
+    new Date(Date.now() + 60_000).toISOString(),
+    new Date().toISOString()
+  );
+  await withServer(new GeminiService(undefined, "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" }), async (baseUrl) => {
+    const startedResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "first-session", message: "Estimate three projects at $150 each." })
+    });
+    const started = await startedResponse.json() as { task: { id: string; status: string } };
+    assert.equal(startedResponse.status, 202);
+    assert.equal(started.task.status, "planning");
+
+    let task: { status: string } | undefined;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const taskResponse = await fetch(`${baseUrl}/api/agent/tasks/${started.task.id}?sessionId=first-session`);
+      const payload = await taskResponse.json() as { task: { status: string } };
+      task = payload.task;
+      if (task.status === "completed" || task.status === "failed") break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(task?.status, "completed");
+
+    const ownTasksResponse = await fetch(`${baseUrl}/api/agent/tasks?sessionId=first-session`);
+    const ownTasks = await ownTasksResponse.json() as { tasks: Array<{ id: string }> };
+    const otherTasksResponse = await fetch(`${baseUrl}/api/agent/tasks?sessionId=other-session`);
+    const otherTasks = await otherTasksResponse.json() as { tasks: Array<{ id: string }> };
+    assert.equal(ownTasks.tasks.length, 1);
+    assert.equal(ownTasks.tasks[0].id, started.task.id);
+    assert.equal(otherTasks.tasks.length, 0);
+    const statusResponse = await fetch(`${baseUrl}/api/status?sessionId=first-session`);
+    const status = await statusResponse.json() as {
+      defaultProvider: string;
+      providers: { ollama: { model: string }; gemini: { model: string } };
+      gemini: {
+        usage: {
+          requestsPerDay: number;
+          remainingRequestsToday: number;
+          limits: { requestsPerMinute: number; requestsPerDay: number; tokensPerMinute: number };
+        };
+      };
+      agents: Array<{ id: string; completedCount: number }>;
+      managedTasks: Array<{ title: string; priority: string }>;
+      reminders: Array<{ title: string; state: string }>;
+      memories: Array<unknown>;
+    };
+    assert.equal(status.defaultProvider, "ollama");
+    assert.equal(status.providers.ollama.model, "llama3.2:3b");
+    assert.equal(status.gemini.usage.requestsPerDay, 0);
+    assert.equal(status.gemini.usage.remainingRequestsToday, 10);
+    assert.deepEqual(status.gemini.usage.limits, { requestsPerMinute: 3, requestsPerDay: 10, tokensPerMinute: 10_000 });
+    assert.equal(status.managedTasks[0].title, "Prepare launch notes");
+    assert.equal(status.managedTasks[0].priority, "normal");
+    assert.equal(status.reminders[0].title, "Check the report");
+    assert.equal(status.reminders[0].state, "scheduled");
+    assert.deepEqual(status.agents.map((agent) => agent.id), ["research", "productivity", "document", "system", "memory"]);
+    assert.equal(status.agents.find((agent) => agent.id === "productivity")?.completedCount, 1);
+    assert.equal(status.memories.length, 0);
+  }, engine, personalDataStore);
+});
+
+  test("agent task request IDs make accepted submissions idempotent", async () => {
+    let planCalls = 0;
+    const ai: AgentAI = {
+      async planTask() {
+        planCalls += 1;
+        return {
+          title: "Question",
+          steps: [],
+          response: "A mocked answer.",
+          interactionId: "request-id-interaction"
+        };
+      },
+      async generateTaskResponse() {
+        return { reply: "A direct answer about idempotency.", interactionId: "direct-interaction" };
+      },
+      async generateArtifactContent() {
+        return "Unused fixture.";
+      }
+    };
+    const engine = new AgentEngine(ai, createAgentToolRegistry(ai), new InMemoryAgentTaskStore());
+    const requestId = randomUUID();
+
+    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+      const submit = (message: string) => fetch(`${baseUrl}/api/agent/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "idempotency-session", message, requestId })
+      });
+      const firstResponse = await submit("Explain idempotency.");
+      const first = await firstResponse.json() as { task: { id: string } };
+      const duplicateResponse = await submit("Explain idempotency.");
+      const duplicate = await duplicateResponse.json() as { task: { id: string } };
+
+      assert.equal(firstResponse.status, 202);
+      assert.equal(duplicateResponse.status, 202);
+      assert.equal(duplicate.task.id, first.task.id);
+
+      let taskStatus = "";
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const response = await fetch(`${baseUrl}/api/agent/tasks/${first.task.id}?sessionId=idempotency-session`);
+        const payload = await response.json() as { task: { status: string } };
+        taskStatus = payload.task.status;
+        if (taskStatus === "completed" || taskStatus === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(taskStatus, "completed");
+
+      const replayResponse = await submit("Explain idempotency.");
+      const replay = await replayResponse.json() as { task: { id: string } };
+      assert.equal(replay.task.id, first.task.id);
+      assert.equal(planCalls, 0);
+
+      const conflictingResponse = await submit("A different message.");
+      assert.equal(conflictingResponse.status, 409);
+    }, engine);
+  });
+
+  test("a greeting submitted through the agent API produces one mocked Gemini generation", async () => {
+    const service = new GeminiService("mock-key", "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" });
+    let generationCalls = 0;
+    Object.defineProperty(service, "client", {
+      value: {
+        interactions: {
+          async create() {
+            generationCalls += 1;
+            return { output_text: "Hello! I'm JARVIS.", id: "mock-greeting" };
+          }
+        }
+      }
+    });
+    const engine = new AgentEngine(service, createAgentToolRegistry(service), new InMemoryAgentTaskStore());
+
+    await withServer(service, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/agent/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "greeting-api-session",
+          message: "Hello",
+          provider: "gemini",
+          requestId: randomUUID()
+        })
+      });
+      const payload = await response.json() as { task: { id: string; status: string } };
+      assert.equal(response.status, 202);
+
+      let task: { status: string; finalResponse?: string; steps: unknown[] } | undefined;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const taskResponse = await fetch(
+          `${baseUrl}/api/agent/tasks/${payload.task.id}?sessionId=greeting-api-session`
+        );
+        const taskPayload = await taskResponse.json() as { task: typeof task };
+        task = taskPayload.task;
+        if (task?.status === "completed" || task?.status === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      assert.equal(task?.status, "completed");
+      assert.equal(task?.finalResponse, "Hello! I'm JARVIS.");
+      assert.equal(task?.steps.length, 0);
+      assert.equal(generationCalls, 1);
+    }, engine);
+  });
+
+test("agent approval API accepts its session ID and executes a reviewed document only for that session", async () => {
+  const outputDirectory = resolve(process.cwd(), "data", `api-approval-test-${randomUUID()}`);
+  const ai: AgentAI = {
+    async planTask() {
+      return {
+        title: "Create an approved note",
+        steps: [{ id: "create-note", title: "Create the note", toolId: "create_document", input: { title: "Approval route test" } }]
+      };
+    },
+    async generateTaskResponse() {
+      return { reply: "The approved note was created.", interactionId: "approval-fixture" };
+    },
+    async generateArtifactContent() {
+      return "# Approval route test\n\nVerified fixture content.";
+    }
+  };
+  const engine = new AgentEngine(
+    ai,
+    createAgentToolRegistry(ai, { artifactDirectory: outputDirectory }),
+    new InMemoryAgentTaskStore()
+  );
+
+  try {
+    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+      const startResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "approval-session", message: "Create an approved note." })
+      });
+      const started = await startResponse.json() as { task: { id: string } };
+      assert.equal(startResponse.status, 202);
+
+      let waitingTask: { status: string; steps: Array<{ id: string; status: string }> } | undefined;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const response = await fetch(`${baseUrl}/api/agent/tasks/${started.task.id}?sessionId=approval-session`);
+        const payload = await response.json() as { task: typeof waitingTask };
+        waitingTask = payload.task;
+        if (waitingTask?.status === "waiting_for_approval" || waitingTask?.status === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(waitingTask?.status, "waiting_for_approval");
+
+      const approvalPath = `${baseUrl}/api/agent/tasks/${started.task.id}/approval/create-note`;
+      const rejectedSession = await fetch(approvalPath, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "another-session", action: "approve" })
+      });
+      assert.equal(rejectedSession.status, 404);
+
+      const approvalResponse = await fetch(approvalPath, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "approval-session", action: "approve" })
+      });
+      assert.equal(approvalResponse.status, 200);
+
+      let completedTask: { status: string; steps: Array<{ status: string; result?: { artifactId?: string } }> } | undefined;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const response = await fetch(`${baseUrl}/api/agent/tasks/${started.task.id}?sessionId=approval-session`);
+        const payload = await response.json() as { task: typeof completedTask };
+        completedTask = payload.task;
+        if (completedTask?.status === "completed" || completedTask?.status === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(completedTask?.status, "completed");
+      const artifactId = completedTask?.steps[0]?.result?.artifactId;
+      assert.equal(typeof artifactId, "string");
+      assert.match(artifactId ?? "", /\.md$/);
+      assert.match(await readFile(resolve(outputDirectory, artifactId ?? ""), "utf8"), /Verified fixture content/);
+    }, engine);
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
+});
+
+test("mission control API validates actions and cancels an approval-pending task only within its session", async () => {
+  const outputDirectory = resolve(process.cwd(), "data", `api-control-test-${randomUUID()}`);
+  const ai: AgentAI = {
+    async planTask() {
+      return {
+        title: "Create a controlled note",
+        steps: [{ id: "create-note", title: "Create the note", toolId: "create_document", input: { title: "Control route test" } }]
+      };
+    },
+    async generateTaskResponse() {
+      return { reply: "The controlled note was created.", interactionId: "control-fixture" };
+    },
+    async generateArtifactContent() {
+      return "# Control route test\n\nFixture content.";
+    }
+  };
+  const engine = new AgentEngine(
+    ai,
+    createAgentToolRegistry(ai, { artifactDirectory: outputDirectory }),
+    new InMemoryAgentTaskStore()
+  );
+
+  try {
+    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+      const startResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "control-session", message: "Create a controlled note." })
+      });
+      const started = await startResponse.json() as { task: { id: string } };
+      assert.equal(startResponse.status, 202);
+
+      let waiting = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const response = await fetch(`${baseUrl}/api/agent/tasks/${started.task.id}?sessionId=control-session`);
+        const payload = await response.json() as { task: { status: string } };
+        if (payload.task.status === "waiting_for_approval") {
+          waiting = true;
+          break;
+        }
+        assert.notEqual(payload.task.status, "failed");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(waiting, true);
+
+      const controlUrl = `${baseUrl}/api/agent/tasks/${started.task.id}/control`;
+      const wrongSession = await fetch(controlUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "other-session", action: "cancel" })
+      });
+      assert.equal(wrongSession.status, 404);
+
+      const invalidAction = await fetch(controlUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "control-session", action: "stop" })
+      });
+      assert.equal(invalidAction.status, 400);
+
+      const cancelResponse = await fetch(controlUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "control-session", action: "cancel" })
+      });
+      const cancelled = await cancelResponse.json() as {
+        task: { status: string; steps: Array<{ status: string; approval?: unknown }> };
+      };
+      assert.equal(cancelResponse.status, 200);
+      assert.equal(cancelled.task.status, "cancelled");
+      assert.equal(cancelled.task.steps[0].status, "skipped");
+      assert.equal(cancelled.task.steps[0].approval, undefined);
+    }, engine);
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
+});
+
+test("PDF artifacts support inline preview and explicit download", async () => {
+  const artifactId = `${randomUUID()}.pdf`;
+  const artifactPath = resolve(artifactDirectory, artifactId);
+  const bytes = Buffer.from("%PDF-1.4\n%%EOF\n", "ascii");
+  await mkdir(artifactDirectory, { recursive: true });
+
+  try {
+    await writeFile(artifactPath, bytes, { flag: "wx" });
+    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+      const preview = await fetch(`${baseUrl}/api/agent/artifacts/${artifactId}?preview=true`);
+      assert.equal(preview.status, 200);
+      assert.match(preview.headers.get("content-disposition") ?? "", /^inline;/);
+      assert.deepEqual(Buffer.from(await preview.arrayBuffer()), bytes);
+
+      const download = await fetch(`${baseUrl}/api/agent/artifacts/${artifactId}`);
+      assert.equal(download.status, 200);
+      assert.match(download.headers.get("content-disposition") ?? "", /^attachment;/);
+    });
+  } finally {
+    await rm(artifactPath, { force: true });
+  }
+});
+
+test("vision API sends a validated real PNG upload to the configured provider without storing it", async () => {
+  const image = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    "base64"
+  );
+  let receivedImage: Buffer | undefined;
+  let receivedMimeType = "";
+  let receivedQuestion = "";
+  const provider: GeminiProvider = {
+    model: "gemini-4-hydrogen",
+    visionModel: "gemini-4-hydrogen",
+    configured: true,
+    async generateReply() {
+      return { reply: "unused", interactionId: "unused" };
+    },
+    async analyzeImage(bytes, mimeType, question) {
+      receivedImage = Buffer.from(bytes);
+      receivedMimeType = mimeType;
+      receivedQuestion = question;
+      return { analysis: "Visible image analysis from the provider.", model: "gemini-4-hydrogen" };
+    }
+  };
+
+  await withServer(provider, async (baseUrl) => {
+    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe the uploaded image.", provider: "gemini" });
+    const response = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: image
+    });
+    const payload = await response.json() as { analysis: string; model: string };
+    assert.equal(response.status, 200);
+    assert.equal(payload.analysis, "Visible image analysis from the provider.");
+    assert.equal(payload.model, "gemini-4-hydrogen");
+    assert.deepEqual(receivedImage, image);
+    assert.equal(receivedMimeType, "image/png");
+    assert.equal(receivedQuestion, "Describe the uploaded image.");
+
+    const mismatch = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: image
+    });
+    assert.equal(mismatch.status, 415);
+
+    const empty = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: Buffer.alloc(0)
+    });
+    assert.equal(empty.status, 400);
+
+    const status = await fetch(`${baseUrl}/api/status?sessionId=vision-session`);
+    const statusPayload = await status.json() as { memories: unknown[] };
+    assert.deepEqual(statusPayload.memories, []);
+  });
+});
+
+test("vision API reports missing Gemini configuration instead of fabricating analysis", async () => {
+  const image = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    "base64"
+  );
+  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe this.", provider: "gemini" });
+    const response = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: image
+    });
+    const payload = await response.json() as { error: { code: string } };
+    assert.equal(response.status, 503);
+    assert.equal(payload.error.code, "GEMINI_NOT_CONFIGURED");
+  });
+});
+
+test("memory API requires consent, scopes CRUD/search to the session, and rejects credential-like content", async () => {
+  const store = new InMemoryMemoryStore();
+  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    const createUrl = `${baseUrl}/api/memories`;
+    const createMemory = (body: Record<string, unknown>) => fetch(createUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+
+    const noConsent = await createMemory({
+      sessionId: "memory-session",
+      content: "The project is AgroRover AI.",
+      kind: "project"
+    });
+    assert.equal(noConsent.status, 400);
+
+    const sensitive = await createMemory({
+      sessionId: "memory-session",
+      content: "The api key=unsafe-token-value",
+      kind: "context",
+      consent: true
+    });
+    assert.equal(sensitive.status, 400);
+
+    const createdResponse = await createMemory({
+      sessionId: "memory-session",
+      content: "My project is AgroRover AI, focused on crop monitoring.",
+      tags: ["agriculture", "project"],
+      kind: "project",
+      consent: true
+    });
+    assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json() as { memory: TestSavedMemory };
+    assert.equal(created.memory.kind, "project");
+
+    const searchQuery = new URLSearchParams({ sessionId: "memory-session", query: "AgroRover crop" });
+    const searchResponse = await fetch(`${baseUrl}/api/memories/search?${searchQuery}`);
+    const searchPayload = await searchResponse.json() as { memories: TestSavedMemory[] };
+    assert.equal(searchPayload.memories.length, 1);
+    assert.equal(searchPayload.memories[0].id, created.memory.id);
+
+    const otherSessionQuery = new URLSearchParams({ sessionId: "other-session", query: "AgroRover" });
+    const otherSession = await fetch(`${baseUrl}/api/memories/search?${otherSessionQuery}`);
+    assert.equal((await otherSession.json() as { memories: unknown[] }).memories.length, 0);
+
+    const updateResponse = await fetch(`${baseUrl}/api/memories/${created.memory.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "memory-session",
+        content: "AgroRover AI builds autonomous crop-monitoring rovers.",
+        tags: ["project", "robotics"],
+        kind: "project",
+        consent: true
+      })
+    });
+    assert.equal(updateResponse.status, 200);
+    assert.match((await updateResponse.json() as { memory: TestSavedMemory }).memory.content, /autonomous/);
+
+    const wrongSessionDelete = await fetch(`${baseUrl}/api/memories/${created.memory.id}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "other-session", consent: true })
+    });
+    assert.equal(wrongSessionDelete.status, 404);
+
+    const deleteResponse = await fetch(`${baseUrl}/api/memories/${created.memory.id}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "memory-session", consent: true })
+    });
+    assert.equal(deleteResponse.status, 204);
+    assert.equal((await store.list("memory-session")).length, 0);
+  }, undefined, undefined, store);
+});

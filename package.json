@@ -1,0 +1,48 @@
+{
+  "name": "jarvis-ai",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "dev:api": "tsx watch server/src/index.ts",
+    "dev:full": "concurrently -k -n api,web \"npm:dev:api\" \"npm:dev\"",
+    "build": "tsc -b && tsc --noEmit -p tsconfig.server.json && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test:api": "tsx --test server/test/app.test.ts",
+    "test:agent": "tsx --test server/test/agent-engine.test.ts",
+    "test:quota": "tsx --test server/test/gemini-request-manager.test.ts server/test/gemini-service.test.ts server/test/app.test.ts",
+    "test:accounts": "tsx --test server/test/account-store.test.ts",
+    "test:gemini": "tsx --test server/test/gemini-live.test.ts",
+    "migrate:postgres": "tsx server/src/migrate-postgres.ts",
+    "migrate:sqlite-to-postgres": "tsx server/src/migrate-sqlite-to-postgres.ts",
+    "companion:pair": "tsx companion/jarvis-companion.ts pair",
+    "companion:action": "tsx companion/jarvis-companion.ts action"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "pg": "^8.23.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.7",
+    "ws": "^8.23.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "concurrently": "^10.1.0",
+    "tsx": "^4.23.16"
+  }
+}
