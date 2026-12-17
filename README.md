@@ -230,3 +230,5 @@ JARVIS X UI pass: production build passed. Browser checks exercised all eight ex
 The audit fixed two integration defects: the approval endpoint rejected the session ID required by the frontend, and a Vite port fallback caused proxied write requests to fail CORS. Both have regression/browser verification. The API and frontend now bind to loopback by default.
 
 Browser smoke checks verified all eight navigation destinations, backend connectivity through the loopback proxy including a fallback port, responsive layout at a 375 px viewport without horizontal overflow, image preview and missing-key error handling, memory create/search/edit/delete, typed fallback error handling, and browser speech-synthesis start/stop controls. The browser's microphone permission was available, but its Speech Recognition service returned a network error; successful transcription and a spoken AI answer were therefore not verified in this environment. No live Gemini conversation, vision analysis, or web research was claimed.
+#   J a r v i s - X  
+ 
