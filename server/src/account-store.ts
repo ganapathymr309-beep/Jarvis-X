@@ -14,7 +14,7 @@ export type UserPreferences = {
   assistantName: string;
   assistantPersonality: string;
   responseTone: string;
-  modelPreference: "auto" | "ollama" | "gemini";
+  modelPreference: "auto" | "ollama" | "openrouter";
   language: string;
   voiceURI: string;
   wakeWordEnabled: boolean;

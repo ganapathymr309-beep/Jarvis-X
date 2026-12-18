@@ -2,7 +2,7 @@ export type AgentTaskStatus = "planning" | "running" | "waiting_for_approval" | 
 export type AgentTaskControlRequest = "pause" | "cancel";
 export type AgentStepStatus = "pending" | "running" | "waiting_for_approval" | "completed" | "failed" | "skipped";
 export type SpecializedAgentId = string;
-export type AIProviderId = "ollama" | "gemini";
+export type AIProviderId = "ollama" | "openrouter";
 export type ConversationMessage = {
   role: "user" | "assistant";
   content: string;
@@ -23,6 +23,8 @@ export type AgentPlan = {
   interactionId?: string;
 };
 
+export type AgentPlanValidator = (plan: AgentPlan) => string | undefined;
+
 export type AgentActivity = {
   id: string;
   title: string;
@@ -41,6 +43,12 @@ export type AgentDescriptor = {
 
 export type AgentMissionState = AgentDescriptor & {
   status: string;
+  initializationStatus?: "INITIALIZING" | "INITIALIZED";
+  connectionStatus?: "CONNECTED" | "OFFLINE";
+  executionStatus?: "IDLE" | "RUNNING" | "COMPLETED" | "FAILED";
+  lastHeartbeat?: string;
+  lastSuccessfulExecution?: string;
+  lastError?: string;
   assignedTasks: Array<{
     taskId: string;
     taskTitle: string;
@@ -125,7 +133,8 @@ export interface AgentAI {
     previousInteractionId?: string,
     requestScope?: string,
     provider?: AIProviderId,
-    conversationHistory?: ConversationMessage[]
+    conversationHistory?: ConversationMessage[],
+    validatePlan?: AgentPlanValidator
   ): Promise<AgentPlan>;
   generateTaskResponse(
     request: string,

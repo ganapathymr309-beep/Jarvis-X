@@ -68,7 +68,7 @@ export class AgentEngine {
       if (requestMatch) {
         if (
           normalizeRequest(requestMatch.request) !== normalizedRequest ||
-          (requestMatch.provider ?? "gemini") !== provider
+          (requestMatch.provider ?? "openrouter") !== provider
         ) {
           throw new AgentEngineError("AGENT_REQUEST_ID_REUSED", "This request ID was already used for a different message or provider.", 409);
         }
@@ -78,7 +78,7 @@ export class AgentEngine {
 
     const existing = Array.from(this.tasks.values()).find((task) =>
       task.sessionId === sessionId &&
-      (task.provider ?? "gemini") === provider &&
+      (task.provider ?? "openrouter") === provider &&
       isActive(task.status) &&
       normalizeRequest(task.request) === normalizedRequest
     );
@@ -226,7 +226,7 @@ export class AgentEngine {
     return this.copy(task);
   }
 
-  async status(sessionId: string) {
+  async status(sessionId: string, healthOverride?: { healthy: boolean; error?: string }) {
     const tasks = await this.listTasks(sessionId);
     const currentTask = tasks.find((task) => isActive(task.status)) ?? tasks[0];
     const allActivity = tasks.flatMap((task) => task.activity.map((item) => ({ ...item, taskTitle: task.title })))
@@ -248,7 +248,8 @@ export class AgentEngine {
       .slice(0, 8);
     const approvals: AgentApproval[] = tasks.flatMap((task) => task.steps
       .flatMap((step) => step.approval ? [step.approval] : []));
-    const agents: AgentMissionState[] = this.specializedAgents.describe().map((descriptor) => {
+    const healthSnapshots = await this.specializedAgents.describeStatus(healthOverride);
+    const agents: AgentMissionState[] = healthSnapshots.map((descriptor) => {
       const assigned = tasks.flatMap((task) => task.steps
         .filter((step) => step.agentId === descriptor.id)
         .map((step) => ({ task, step })))
@@ -259,9 +260,19 @@ export class AgentEngine {
       const active = assigned.filter(({ task, step }) => isActive(task.status) &&
         (step.status === "pending" || step.status === "running" || step.status === "waiting_for_approval"));
       const last = assigned[0];
+      const executionStatus = active[0]?.step.status === "running"
+        ? "RUNNING"
+        : descriptor.executionStatus === "FAILED"
+          ? "FAILED"
+          : last?.step.status === "failed"
+            ? "FAILED"
+          : last?.step.status === "completed"
+            ? "COMPLETED"
+            : "IDLE";
       return {
         ...descriptor,
-        status: active[0]?.step.status ?? (last?.step.status === "failed" ? "failed" : "idle"),
+        status: descriptor.connectionStatus === "CONNECTED" ? "connected" : "failed",
+        executionStatus,
         assignedTasks: active.slice(0, 4).map(({ task, step }) => ({
           taskId: task.id,
           taskTitle: task.title,
@@ -276,9 +287,24 @@ export class AgentEngine {
         failedCount: assigned.filter(({ step }) => step.status === "failed").length
       };
     });
+    const healthyAgentCount = agents.filter((agent) =>
+      agent.initializationStatus === "INITIALIZED" &&
+      agent.connectionStatus === "CONNECTED"
+    ).length;
+    const activeTaskExists = tasks.some((task) => task.status === "planning" || task.status === "running");
+    const hasInitializationFailure = agents.some((agent) => agent.initializationStatus !== "INITIALIZED");
+    const agentStatus = agents.length === 0 || healthyAgentCount === 0
+      ? "Failed"
+      : hasInitializationFailure
+        ? "Initializing"
+        : healthyAgentCount < agents.length
+          ? "Partial failure"
+          : activeTaskExists
+            ? "Running"
+            : "Connected";
 
     return {
-      agent: currentTask ? statusLabel(currentTask.status) : "Idle",
+      agent: agentStatus,
       currentTask: currentTask?.title ?? "No active mission",
       progress: currentTask?.progress ?? 0,
       currentStep: currentTask?.steps.find((step) => step.id === currentTask.currentStepId)?.title,
@@ -331,13 +357,79 @@ export class AgentEngine {
 
     try {
       if (task.status === "planning") {
-        if (isDirectConversation(task.request)) {
+        const desktopRequest = parseDesktopCommandRequest(task.request);
+        if (desktopRequest?.kind === "open_application" && this.tools.has("open_application")) {
+          if (!desktopRequest.applicationId) {
+            task.status = "failed";
+            task.error = `Application "${desktopRequest.requestedName}" is not in the approved desktop application registry.`;
+            task.finalResponse = task.error;
+            task.progress = 100;
+            task.currentStepId = undefined;
+            this.recordActivity(task, "Desktop action rejected", task.error, "failed");
+            this.updateTask(task);
+            await this.persist();
+            return;
+          }
+          const applicationId = desktopRequest.applicationId;
+          const plan: AgentPlan = {
+            title: `Open ${applicationId}`,
+            steps: [{
+              id: "open-application",
+              title: `Open ${applicationId}`,
+              agentId: "system",
+              toolId: "open_application",
+              input: { applicationId }
+            }],
+            interactionId: randomUUID()
+          };
+          this.applyPlan(task, plan);
+          task.previousInteractionId = plan.interactionId ?? task.previousInteractionId;
+          task.status = "running";
+          this.recordActivity(task, "Plan ready", "1 execution step planned.", "running");
+          this.updateTask(task);
+          await this.persist();
+        } else if (desktopRequest?.kind === "close_application" && this.tools.has("close_application")) {
+          if (!desktopRequest.applicationId) {
+            task.status = "failed";
+            task.error = `Application "${desktopRequest.requestedName}" is not in the approved desktop application registry.`;
+            task.finalResponse = task.error;
+            task.progress = 100;
+            this.recordActivity(task, "Desktop action rejected", task.error, "failed");
+            this.updateTask(task);
+            await this.persist();
+            return;
+          }
+          const plan: AgentPlan = {
+            title: `Close ${desktopRequest.applicationId}`,
+            steps: [{ id: "close-application", title: `Close ${desktopRequest.applicationId}`, agentId: "system", toolId: "close_application", input: { applicationId: desktopRequest.applicationId } }],
+            interactionId: randomUUID()
+          };
+          this.applyPlan(task, plan);
+          task.previousInteractionId = plan.interactionId ?? plan.interactionId;
+          task.status = "running";
+          this.recordActivity(task, "Plan ready", "1 close execution step planned.", "running");
+          this.updateTask(task);
+          await this.persist();
+        } else if (desktopRequest?.kind === "open_website" && this.tools.has("open_website")) {
+          const plan: AgentPlan = {
+            title: `Open ${desktopRequest.url}`,
+            steps: [{ id: "open-website", title: `Open ${desktopRequest.url}`, agentId: "system", toolId: "open_website", input: { url: desktopRequest.url, ...(desktopRequest.browserId ? { browserId: desktopRequest.browserId } : {}) } }],
+            interactionId: randomUUID()
+          };
+          this.applyPlan(task, plan);
+          task.previousInteractionId = plan.interactionId ?? plan.interactionId;
+          task.status = "running";
+          this.recordActivity(task, "Plan ready", "1 website execution step planned.", "running");
+          this.updateTask(task);
+          await this.persist();
+        } else {
+          if (isDirectConversation(task.request)) {
           const result = await this.ai.generateTaskResponse(
             task.request,
             [],
             task.previousInteractionId,
             task.id,
-            task.provider ?? "gemini",
+            task.provider ?? "openrouter",
             task.conversationHistory
           );
           if (!result.reply.trim() || !result.interactionId) {
@@ -353,35 +445,37 @@ export class AgentEngine {
           this.updateTask(task);
           await this.persist();
           return;
-        }
-        const tools = this.tools.describe().map((tool) => ({
-          ...tool,
-          agentId: this.specializedAgents.agentForTool(tool.id)
-        }));
-        const plan = await this.ai.planTask(
-          task.request,
-          tools,
-          task.previousInteractionId,
-          task.id,
-          task.provider ?? "gemini",
-          task.conversationHistory
-        );
-        this.applyPlan(task, plan);
-        task.previousInteractionId = plan.interactionId ?? task.previousInteractionId;
-        task.status = "running";
-        this.recordActivity(task, "Plan ready", `${task.steps.length} execution step${task.steps.length === 1 ? "" : "s"} planned.`, "running");
-        this.updateTask(task);
-        await this.persist();
-        if (task.steps.length === 0 && plan.response?.trim()) {
-          task.finalResponse = plan.response.trim();
-          task.interactionId = plan.interactionId;
-          task.status = "completed";
-          task.progress = 100;
-          task.currentStepId = undefined;
-          this.recordActivity(task, "Task completed", "The response was provided directly by the task planner.", "completed");
+          }
+          const tools = this.tools.describe().map((tool) => ({
+            ...tool,
+            agentId: this.specializedAgents.agentForTool(tool.id)
+          }));
+          const plan = await this.ai.planTask(
+            task.request,
+            tools,
+            task.previousInteractionId,
+            task.id,
+            task.provider ?? "openrouter",
+            task.conversationHistory,
+            (candidate) => this.validatePlan(candidate)
+          );
+          this.applyPlan(task, plan);
+          task.previousInteractionId = plan.interactionId ?? task.previousInteractionId;
+          task.status = "running";
+          this.recordActivity(task, "Plan ready", `${task.steps.length} execution step${task.steps.length === 1 ? "" : "s"} planned.`, "running");
           this.updateTask(task);
           await this.persist();
-          return;
+          if (task.steps.length === 0 && plan.response?.trim()) {
+            task.finalResponse = plan.response.trim();
+            task.interactionId = plan.interactionId;
+            task.status = "completed";
+            task.progress = 100;
+            task.currentStepId = undefined;
+            this.recordActivity(task, "Task completed", "The response was provided directly by the task planner.", "completed");
+            this.updateTask(task);
+            await this.persist();
+            return;
+          }
         }
       }
 
@@ -457,7 +551,7 @@ export class AgentEngine {
             await this.persist();
             completed = true;
           } catch (error) {
-            if (tool.retrySafe && step.attempts <= MAX_TOOL_RETRIES && !isGeminiProviderError(error)) {
+            if (tool.retrySafe && step.attempts <= MAX_TOOL_RETRIES && !isProviderError(error)) {
               this.recordActivity(task, `${agent.name} retrying`, `${tool.descriptor.name} failed; retrying once.`, "running", agentId);
               await this.persist();
               await delay(250);
@@ -489,12 +583,30 @@ export class AgentEngine {
       const results = task.steps
         .filter((step) => step.status === "completed")
         .map((step) => ({ stepId: step.id, title: step.title, toolId: step.toolId, result: step.result }));
+      const desktopStep = task.steps.find((step) => ["open_application", "close_application", "open_website"].includes(step.toolId));
+      if (desktopStep) {
+        const desktopResult = desktopStep.result;
+        const message = isRecord(desktopResult) && typeof desktopResult.message === "string"
+          ? desktopResult.message
+          : desktopStep.status === "completed"
+            ? "The desktop application launch request completed."
+            : "The desktop application could not be launched.";
+        task.finalResponse = message;
+        task.status = desktopResult && isRecord(desktopResult) && desktopResult.succeeded === false ? "failed" : "completed";
+        task.progress = 100;
+        task.error = task.status === "failed" ? message : undefined;
+        task.currentStepId = undefined;
+        this.recordActivity(task, "Desktop action completed", message, "completed");
+        this.updateTask(task);
+        await this.persist();
+        return;
+      }
       const final = await this.ai.generateTaskResponse(
         task.request,
         results,
         task.previousInteractionId,
         task.id,
-        task.provider ?? "gemini",
+        task.provider ?? "openrouter",
         task.conversationHistory
       );
       if (!final.reply.trim() || !final.interactionId) throw new Error("The final response could not be verified.");
@@ -540,8 +652,8 @@ export class AgentEngine {
     });
 
     let response: { reply: string; interactionId: string } | undefined;
-    const provider = task.provider ?? "gemini";
-    if (!(provider === "gemini" && isGeminiProviderError(cause))) {
+    const provider = task.provider ?? "openrouter";
+    if (!(provider === "openrouter" && isProviderError(cause))) {
       try {
         response = await this.ai.generateTaskResponse(
           task.request,
@@ -582,9 +694,8 @@ export class AgentEngine {
   }
 
   private applyPlan(task: AgentTask, plan: AgentPlan) {
-    if (!plan.title.trim() || plan.title.length > 200 || plan.steps.length > MAX_PLAN_STEPS) {
-      throw new Error("The task planner returned an invalid plan.");
-    }
+    const validationError = this.validatePlan(plan);
+    if (validationError) throw new Error(validationError);
     const ids = new Set<string>();
     const steps: AgentStep[] = plan.steps.map((planned) => {
       if (!/^[a-zA-Z0-9_-]{1,64}$/.test(planned.id) || ids.has(planned.id)) {
@@ -612,12 +723,45 @@ export class AgentEngine {
     task.progress = calculateProgress(steps);
   }
 
+  private validatePlan(plan: AgentPlan) {
+    if (!plan || typeof plan.title !== "string" || !plan.title.trim() || plan.title.length > 200 ||
+      !Array.isArray(plan.steps) || plan.steps.length > MAX_PLAN_STEPS) {
+      return "The task planner returned an invalid plan.";
+    }
+    const ids = new Set<string>();
+    for (const planned of plan.steps) {
+      if (!planned || typeof planned.id !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,64}$/.test(planned.id) || ids.has(planned.id)) {
+        return "The task plan contains duplicate or invalid step identifiers.";
+      }
+      ids.add(planned.id);
+      if (typeof planned.title !== "string" || !planned.title.trim() || planned.title.length > 200) {
+        return "The task plan contains an invalid step title.";
+      }
+      if (typeof planned.toolId !== "string" || !this.tools.has(planned.toolId)) {
+        return `The task plan references tool "${String(planned.toolId)}" that is not registered.`;
+      }
+      const tool = this.tools.get(planned.toolId);
+      const parsed = tool.schema.safeParse(planned.input);
+      if (!parsed.success) {
+        return `The planner supplied invalid input for ${tool.descriptor.name}: ${parsed.error.issues[0]?.message || "check the arguments."}`;
+      }
+      const agentId: SpecializedAgentId = planned.agentId ?? this.specializedAgents.findAgentForTool(planned.toolId) ?? "";
+      try {
+        this.specializedAgents.assertCanHandle(agentId, planned.toolId);
+      } catch {
+        return `The task plan assigns "${planned.toolId}" to an agent that is not authorized: "${agentId}".`;
+      }
+    }
+    return undefined;
+  }
+
   private executionContext(task: AgentTask): ToolExecutionContext {
     return {
       taskId: task.id,
       sessionId: task.sessionId,
       request: task.request,
-      provider: task.provider ?? "gemini",
+      provider: task.provider ?? "openrouter",
       conversationHistory: task.conversationHistory,
       previousResults: task.steps
         .filter((step) => step.status === "completed")
@@ -719,8 +863,95 @@ function normalizeRequest(request: string) {
   return request.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function isDirectConversation(request: string) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function parseApplicationOpenRequest(request: string): { applicationId?: string; requestedName: string } | undefined {
+  const normalized = normalizeRequest(request)
+    .replace(/^(?:please\s+)?(?:can you\s+)?/, "")
+    .replace(/[.!?]+$/, "")
+    .trim();
+  if (!/^(?:open|launch|start)\s+.+$/.test(normalized)) return undefined;
+
+  const name = normalized.replace(/^(?:open|launch|start)\s+/, "").trim();
+  const aliases: Record<string, string> = {
+    whatsapp: "whatsapp",
+    spotify: "spotify",
+    chrome: "chrome",
+    "google chrome": "chrome",
+    "cmd": "command_prompt",
+    "command prompt": "command_prompt",
+    "windows command prompt": "command_prompt",
+    "task manager": "task_manager",
+    edge: "edge",
+    "microsoft edge": "edge",
+    vscode: "vscode",
+    "vs code": "vscode",
+    "visual studio code": "vscode",
+    explorer: "explorer",
+    "file explorer": "explorer",
+    "windows explorer": "explorer",
+    notepad: "notepad",
+    paint: "paint",
+    calculator: "calculator",
+    terminal: "terminal",
+    settings: "settings",
+    teams: "teams",
+    "microsoft teams": "teams",
+    outlook: "outlook",
+    word: "word",
+    "microsoft word": "word",
+    excel: "excel",
+    "microsoft excel": "excel",
+    powerpoint: "powerpoint",
+    "microsoft powerpoint": "powerpoint",
+    discord: "discord",
+    telegram: "telegram"
+  };
+  return { applicationId: aliases[name], requestedName: name };
+}
+
+export function detectApplicationOpenRequest(request: string): string | undefined {
+  return parseApplicationOpenRequest(request)?.applicationId;
+}
+
+export function parseDesktopCommandRequest(request: string): 
+  | { kind: "open_application"; applicationId?: string; requestedName: string }
+  | { kind: "close_application"; applicationId?: string; requestedName: string }
+  | { kind: "open_website"; url: string; browserId?: "chrome" | "edge" }
+  | undefined {
+  const normalized = normalizeRequest(request).replace(/[.!?]+$/, "").trim();
+  const closeMatch = normalized.match(/^(?:please\s+)?(?:close|exit|quit)\s+(.+)$/);
+  if (closeMatch) {
+    const requestedName = closeMatch[1].replace(/^(?:the\s+)/, "").trim();
+    const parsed = parseApplicationOpenRequest(`open ${requestedName}`);
+    return { kind: "close_application", applicationId: parsed?.applicationId, requestedName };
+  }
+
+  const websiteMatch = normalized.match(/^open\s+(.+?)\s+(?:in|with)\s+(chrome|google chrome|edge|microsoft edge)$/);
+  if (websiteMatch) {
+    const target = websiteMatch[1].trim();
+    const browser = websiteMatch[2];
+    const url = /^https?:\/\//i.test(target) ? target : `https://${target.includes(".") ? target : `${target}.com`}`;
+    try {
+      new URL(url);
+      return { kind: "open_website", url, browserId: browser.includes("edge") ? "edge" : "chrome" };
+    } catch {
+      return undefined;
+    }
+  }
+
+  const open = parseApplicationOpenRequest(request);
+  return open ? { kind: "open_application", applicationId: open.applicationId, requestedName: open.requestedName } : undefined;
+}
+
+export function isDirectConversation(request: string) {
   const normalized = normalizeRequest(request).replace(/[.!?]+$/, "").replace(/,/g, "");
+  if (/^help me create (?:a )?(?:personal )?task(?:\.? ask for the details you need)?$/.test(normalized) ||
+      /^create (?:a )?(?:personal )?task(?:\.? ask for (?:the )?details)?$/.test(normalized)) {
+    return true;
+  }
   if (/^(?:hi|hello|hey|hello there|hi there|good morning|good afternoon|good evening|good night|how are you(?: doing)?|how are you today|how(?:'s| is) it going|what(?:'s| is) up|thanks|thank you|thanks a lot|goodbye|bye|nice to meet you|tell me a joke|who are you|(?:please )?introduce yourself(?: confidently)?|tell me about yourself|what can you do)(?: jarvis)?$/.test(normalized)) {
     return true;
   }
@@ -730,10 +961,10 @@ function isDirectConversation(request: string) {
   return generalQuestion && !requiresExternalContext && !explicitRetrieval;
 }
 
-function isGeminiProviderError(error: unknown) {
+function isProviderError(error: unknown) {
   if (!error || typeof error !== "object" || !("code" in error)) return false;
   const code = error.code;
-  return typeof code === "string" && code.startsWith("GEMINI_");
+  return typeof code === "string" && (code.startsWith("OLLAMA_") || code.startsWith("OPENROUTER_"));
 }
 
 function delay(milliseconds: number) {

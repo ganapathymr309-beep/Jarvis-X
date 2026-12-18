@@ -29,10 +29,10 @@ export class PostgresUsageStore {
     const result = await this.pool.query(
       `SELECT
         COUNT(*)::int AS requests,
-        COUNT(*) FILTER (WHERE provider='gemini' AND status='succeeded')::int AS "geminiRequests",
         COUNT(*) FILTER (WHERE provider='ollama' AND status='succeeded')::int AS "ollamaRequests",
-        COALESCE(SUM(input_tokens) FILTER (WHERE provider='gemini'),0)::int AS "geminiInputTokens",
-        COALESCE(SUM(output_tokens) FILTER (WHERE provider='gemini'),0)::int AS "geminiOutputTokens",
+        COUNT(*) FILTER (WHERE provider='openrouter' AND status='succeeded')::int AS "openrouterRequests",
+        COALESCE(SUM(input_tokens) FILTER (WHERE provider='openrouter'),0)::int AS "openrouterInputTokens",
+        COALESCE(SUM(output_tokens) FILTER (WHERE provider='openrouter'),0)::int AS "openrouterOutputTokens",
         COALESCE(SUM(input_tokens) FILTER (WHERE provider='ollama'),0)::int AS "ollamaInputTokens",
         COALESCE(SUM(output_tokens) FILTER (WHERE provider='ollama'),0)::int AS "ollamaOutputTokens",
         COALESCE(SUM(estimated_tokens_avoided),0)::int AS "estimatedTokensAvoided",
@@ -48,7 +48,7 @@ export class PostgresUsageStore {
     );
     return {
       ...row,
-      geminiTotalTokens: (row.geminiInputTokens ?? 0) + (row.geminiOutputTokens ?? 0),
+      openrouterTotalTokens: (row.openrouterInputTokens ?? 0) + (row.openrouterOutputTokens ?? 0),
       ollamaTotalTokens: (row.ollamaInputTokens ?? 0) + (row.ollamaOutputTokens ?? 0),
       metricsAre: "actual-where-provider-reports-them-estimates-otherwise",
       recent: recent.rows
@@ -58,6 +58,7 @@ export class PostgresUsageStore {
 }
 
 export function createUsageStore() {
+  if (config.nodeEnv === "test") return new UsageStore();
   if (config.databaseUrl) return new PostgresUsageStore(config.databaseUrl);
   return new UsageStore();
 }

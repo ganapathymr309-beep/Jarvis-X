@@ -12,22 +12,25 @@ import { FilePersonalDataStore } from "./agent/personal-data-store.js";
 import type { PersonalDataStore } from "./agent/personal-data-store.js";
 import { FileAgentTaskStore } from "./agent/store.js";
 import { artifactDirectory, createAgentToolRegistry } from "./agent/tools.js";
-import type { AgentAI, AIProviderId, ConversationMessage } from "./agent/types.js";
+import type { AgentAI, AgentPlanValidator, AIProviderId, ConversationMessage } from "./agent/types.js";
 import { config } from "./config.js";
-import { GeminiService, GeminiServiceError, type GeminiProvider } from "./gemini-service.js";
+import { OpenRouterService, AIProviderError, type AIProvider } from "./openrouter-service.js";
 import { OllamaService } from "./ollama-service.js";
+import { SpecializedAgentRegistry } from "./agent/specialized-agents.js";
 import { routeModel, type ModelPreference } from "./model-router.js";
 import { createUsageStore } from "./usage-store-factory.js";
 import { AccountStoreError, sessionCookieName, type UserPreferences } from "./account-store.js";
 import { createAccountStore } from "./account-store-factory.js";
 import { executeDesktopAction, validateDesktopAction, type DesktopAction } from "./desktop-action-engine.js";
+import { getSystemMetrics } from "./system-metrics.js";
+import { isValidPin, PersonalAccessStore } from "./personal-access-store.js";
 
 const chatRequestSchema = z.object({
   sessionId: z.string().trim().min(1).max(128),
   message: z.string().trim().min(1, "Message must not be empty.").max(12000),
   previousInteractionId: z.string().trim().min(1).max(256).optional(),
   requestId: z.string().uuid().optional(),
-  provider: z.enum(["auto", "ollama", "gemini"]).default(
+  provider: z.enum(["auto", "ollama", "openrouter"]).default(
     config.defaultAIProvider === "auto" ? "auto" : config.defaultAIProvider
   ),
   conversationHistory: z.array(z.object({
@@ -36,7 +39,7 @@ const chatRequestSchema = z.object({
   }).strict()).max(12).default([])
 });
 const agentTaskRequestSchema = chatRequestSchema.extend({
-  provider: z.enum(["auto", "ollama", "gemini"]).default("ollama")
+  provider: z.enum(["auto", "ollama", "openrouter"]).default("ollama")
 });
 const sessionIdSchema = z.string().trim().min(1).max(128);
 const approvalRequestSchema = z.object({
@@ -63,7 +66,7 @@ const memoryWriteSchema = z.object({
 const visionQuerySchema = z.object({
   sessionId: z.string().trim().min(1).max(128),
   question: z.string().trim().min(1).max(2000),
-  provider: z.enum(["auto", "ollama", "gemini"]).default(
+  provider: z.enum(["auto", "ollama", "openrouter"]).default(
     config.defaultAIProvider === "auto" ? "auto" : config.defaultAIProvider
   )
 }).strict();
@@ -77,36 +80,60 @@ const loginSchema = z.object({
   email: z.string().trim().email().max(254),
   password: z.string().min(1).max(128)
 }).strict();
+const providerSettingsSchema = z.object({
+  provider: z.enum(["ollama", "openrouter"]),
+  model: z.string().trim().min(1).max(200),
+  baseUrl: z.string().url().max(500),
+  apiKey: z.string().trim().max(500).optional(),
+  visionModel: z.string().trim().min(1).max(200).optional()
+}).strict();
 
 export function createApp(
-  geminiService: GeminiProvider = new GeminiService(
-    config.geminiApiKey,
-    config.geminiModel,
-    config.geminiVisionModel,
-    { quota: config.geminiQuota }
+  openRouterService: AIProvider = new OpenRouterService(
+    config.openrouterApiKey,
+    config.openrouterModel,
+    config.openrouterVisionModel,
+    config.openrouterBaseUrl
   ),
   injectedAgentEngine?: AgentEngine,
   injectedPersonalDataStore?: PersonalDataStore,
   injectedMemoryStore?: MemoryStore,
-  ollamaService: GeminiProvider = new OllamaService(config.ollamaBaseUrl, config.ollamaModel)
+  ollamaService: AIProvider = new OllamaService(config.ollamaBaseUrl, config.ollamaModel, fetch, 300_000, console, config.ollamaVisionModel),
+  injectedPersonalAccessStore?: PersonalAccessStore
 ) {
   const app = express();
   const usageStore = createUsageStore();
   const accountStore = createAccountStore();
+  const personalAccessStore = injectedPersonalAccessStore ?? new PersonalAccessStore();
   const allowedOrigins = new Set(config.frontendOrigins);
-  const agentAI = createAgentAIAdapter(geminiService, ollamaService);
+  const agentAI = createAgentAIAdapter(() => openRouterService, () => ollamaService);
   const personalDataStore = injectedPersonalDataStore ?? new FilePersonalDataStore();
   const memoryStore = injectedMemoryStore ?? new FileMemoryStore();
   const taskStore = new FileAgentTaskStore();
+  const agentTools = createAgentToolRegistry(agentAI, {
+    approvedDirectories: config.approvedDirectories,
+    personalDataStore,
+    memoryStore,
+    taskHistoryStore: taskStore
+  });
+  const specializedAgents = new SpecializedAgentRegistry(agentTools, [], async () => {
+    if (config.defaultAIProvider === "ollama") {
+      if (!(await ollamaService.isAvailable?.())) return { healthy: false, error: "Ollama is unreachable." };
+      if (ollamaService instanceof OllamaService && !(await ollamaService.isModelAvailable())) {
+        return { healthy: false, error: `Ollama model "${ollamaService.model}" is unavailable.` };
+      }
+      return { healthy: true };
+    }
+    if (!(await openRouterService.isAvailable?.())) return { healthy: false, error: "OpenRouter is unavailable." };
+    return { healthy: true };
+  });
   const agentEngine = injectedAgentEngine ?? new AgentEngine(
     agentAI,
-    createAgentToolRegistry(agentAI, {
-      approvedDirectories: config.approvedDirectories,
-      personalDataStore,
-      memoryStore,
-      taskHistoryStore: taskStore
-    }),
-    taskStore
+    agentTools,
+    taskStore,
+    undefined,
+    undefined,
+    specializedAgents
   );
 
   app.disable("x-powered-by");
@@ -121,6 +148,29 @@ export function createApp(
     }
   }));
   app.use(express.json({ limit: "64kb" }));
+
+  app.use((request, response, next) => {
+    if (!personalAccessStore.isConfigured()) {
+      next();
+      return;
+    }
+    const allowed = [
+      "/api/personal-access/",
+      "/api/auth/",
+      "/api/health",
+      "/api/csrf"
+    ].some((path) => request.path === path || request.path.startsWith(path));
+    if (allowed) {
+      next();
+      return;
+    }
+    const accessToken = readCookie(request.headers.cookie, "jarvis_personal_access");
+    if (personalAccessStore.hasSession(accessToken)) {
+      next();
+      return;
+    }
+    response.status(423).json({ error: { code: "PERSONAL_ACCESS_LOCKED", message: "JARVIS is locked. Unlock with your PIN." } });
+  });
 
   app.get("/api/health", (_request, response) => {
     response.json({
@@ -210,30 +260,61 @@ export function createApp(
     }
 
     try {
-      const agentStatus = await agentEngine.status(parsedSession.data);
-      const [managedTasks, reminders, memories, memoryCount] = await Promise.all([
+      const [ollamaHealth, openrouterHealth] = await Promise.all([
+        checkProviderHealth(ollamaService),
+        checkProviderHealth(openRouterService)
+      ]);
+      const defaultAgentProvider = config.defaultAIProvider === "openrouter" ? openrouterHealth : ollamaHealth;
+      const agentStatus = await agentEngine.status(parsedSession.data, {
+        healthy: defaultAgentProvider.status === "Connected",
+        ...(defaultAgentProvider.message ? { error: defaultAgentProvider.message } : {})
+      });
+      const [managedTasksResult, remindersResult, memoriesResult, memoryCountResult] = await Promise.allSettled([
         personalDataStore.listTasks(parsedSession.data),
         personalDataStore.listReminders(parsedSession.data),
         memoryStore.list(parsedSession.data, 20),
         memoryStore.count(parsedSession.data)
       ]);
+      const memoryResults = [memoriesResult, memoryCountResult];
+      const memorySuccessCount = memoryResults.filter((result) => result.status === "fulfilled").length;
+      const memoryStatus = memorySuccessCount === 2 ? "Connected" : memorySuccessCount === 0 ? "Disconnected" : "Degraded";
+      const memoryFailure = memoryResults.find((result) => result.status === "rejected");
+      const memoryError = memoryFailure?.status === "rejected"
+        ? statusError(memoryFailure.reason)
+        : undefined;
+      const managedTasks = managedTasksResult.status === "fulfilled" ? managedTasksResult.value : [];
+      const reminders = remindersResult.status === "fulfilled" ? remindersResult.value : [];
+      const memories = memoriesResult.status === "fulfilled" ? memoriesResult.value : [];
+      const memoryCount = memoryCountResult.status === "fulfilled" ? memoryCountResult.value : undefined;
       response.json({
         backend: "Connected",
         defaultProvider: config.defaultAIProvider,
         providers: {
-          ollama: { status: ollamaService.configured ? "Configured" : "Not configured", model: ollamaService.model },
-          gemini: { status: geminiService.configured ? "Configured" : "Not configured", model: geminiService.model }
+          ollama: { status: ollamaHealth.status, model: ollamaService.model, ...(ollamaHealth.message ? { error: ollamaHealth.message } : {}) },
+          openrouter: { status: openrouterHealth.status, model: openRouterService.model, ...(openrouterHealth.message ? { error: openrouterHealth.message } : {}) }
         },
-        gemini: {
-          status: geminiService.configured ? "Configured" : "Not configured",
-          model: geminiService.model,
-          visionModel: geminiService.visionModel ?? "Not reported",
-          usage: geminiService.getUsageStats?.()
+        openrouter: {
+          status: openrouterHealth.status,
+          connected: openrouterHealth.status === "Connected",
+          ...(openrouterHealth.message ? { error: openrouterHealth.message } : {}),
+          model: openRouterService.model,
+          visionModel: openRouterService.visionModel ?? "Not reported",
+          usage: openRouterService.getUsageStats?.()
+        },
+        voice: {
+          wakeEngine: config.voiceWakeEngine,
+          recognitionMode: config.voiceRecognitionMode,
+          fallback: config.voiceRecognitionFallback,
+          localWakeUrlConfigured: config.voiceLocalWakeUrlConfigured,
+          browserWakeIsOffline: false,
+          localWakeReady: false
         },
         memory: {
-          status: "Session-scoped persistent SQLite memory",
-          connected: true,
-          savedCount: memoryCount
+          status: memoryStatus,
+          connected: memoryStatus === "Connected",
+          scope: "Session-scoped persistent SQLite memory",
+          ...(memoryCount !== undefined ? { savedCount: memoryCount } : {}),
+          ...(memoryError ? { error: memoryError } : {})
         },
         memories: memories.map((memory) => ({
           id: memory.id,
@@ -263,6 +344,141 @@ export function createApp(
     } catch (error) {
       next(error);
     }
+  });
+
+  app.get("/api/system/metrics", async (_request, response, next) => {
+    try {
+      response.set("Cache-Control", "no-store");
+      response.json(await getSystemMetrics());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/providers/settings", async (request, response, next) => {
+    const parsed = providerSettingsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_PROVIDER_SETTINGS", message: parsed.error.issues[0]?.message ?? "Invalid provider settings." } });
+      return;
+    }
+    try {
+      const settings = parsed.data;
+      if (settings.provider === "openrouter") {
+        openRouterService = new OpenRouterService(settings.apiKey || config.openrouterApiKey, settings.model, settings.model, settings.baseUrl);
+      } else {
+        ollamaService = new OllamaService(settings.baseUrl, settings.model, fetch, 300_000, console, settings.visionModel || config.ollamaVisionModel);
+      }
+      response.json({
+        provider: settings.provider,
+        model: settings.model,
+        visionModel: settings.visionModel,
+        baseUrl: settings.baseUrl,
+        apiKeyConfigured: settings.provider === "openrouter" ? Boolean(settings.apiKey || config.openrouterApiKey) : undefined
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/providers/test", async (request, response, next) => {
+    const parsed = providerSettingsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_PROVIDER_SETTINGS", message: parsed.error.issues[0]?.message ?? "Invalid provider settings." } });
+      return;
+    }
+    try {
+      const settings = parsed.data;
+      const service: AIProvider = settings.provider === "openrouter"
+        ? new OpenRouterService(settings.apiKey || config.openrouterApiKey, settings.model, settings.model, settings.baseUrl)
+        : new OllamaService(settings.baseUrl, settings.model, fetch, 300_000, console, settings.visionModel || config.ollamaVisionModel);
+      if (!service.configured) {
+        response.status(503).json({ provider: settings.provider, status: "Disconnected", message: `${settings.provider} is not configured.` });
+        return;
+      }
+      const result = await service.generateReply("Reply with exactly: JARVIS provider OK");
+      response.json({ provider: settings.provider, status: "Connected", model: settings.model, reply: result.reply });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/personal-access/status", (request, response) => {
+    response.set("Cache-Control", "no-store");
+    const token = readCookie(request.headers.cookie, "jarvis_personal_access");
+    response.json(personalAccessStore.status(token));
+  });
+
+  app.post("/api/personal-access/setup", (request, response) => {
+    const parsed = z.object({ pin: z.string(), confirmPin: z.string() }).strict().safeParse(request.body);
+    if (!parsed.success || parsed.data.pin !== parsed.data.confirmPin || !isValidPin(parsed.data.pin)) {
+      response.status(400).json({ error: { code: "INVALID_PIN", message: "Enter matching PIN codes containing 4 to 8 digits." } });
+      return;
+    }
+    try {
+      personalAccessStore.setup(parsed.data.pin);
+      const token = personalAccessStore.createSession();
+      setPersonalAccessCookie(response, token);
+      response.status(201).json({ configured: true, unlocked: true });
+    } catch (error) {
+      response.status(409).json({ error: { code: "PIN_SETUP_FAILED", message: error instanceof Error ? error.message : "PIN setup failed." } });
+    }
+  });
+
+  app.post("/api/personal-access/unlock", (request, response) => {
+    const parsed = z.object({ pin: z.string().min(1).max(8) }).strict().safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_PIN", message: "A valid PIN is required." } });
+      return;
+    }
+    const result = personalAccessStore.verify(parsed.data.pin);
+    if (result.status === "blocked") {
+      response.status(429).json({ error: { code: "PERSONAL_ACCESS_BLOCKED", message: "Too many incorrect attempts. Try again later.", retryAt: "retryAt" in result ? result.retryAt : undefined } });
+      return;
+    }
+    if (result.status !== "valid") {
+      response.status(401).json({ error: { code: "INVALID_PIN", message: "Incorrect PIN.", attemptsRemaining: "attemptsRemaining" in result ? result.attemptsRemaining : 0 } });
+      return;
+    }
+    const token = personalAccessStore.createSession();
+    setPersonalAccessCookie(response, token);
+    response.json({ configured: true, unlocked: true });
+  });
+
+  app.post("/api/personal-access/change", (request, response) => {
+    const accessToken = readCookie(request.headers.cookie, "jarvis_personal_access");
+    if (!personalAccessStore.hasSession(accessToken)) {
+      response.status(423).json({ error: { code: "PERSONAL_ACCESS_LOCKED", message: "Unlock JARVIS before changing the PIN." } });
+      return;
+    }
+    const parsed = z.object({ currentPin: z.string(), newPin: z.string(), confirmPin: z.string() }).strict().safeParse(request.body);
+    if (!parsed.success || parsed.data.newPin !== parsed.data.confirmPin || !isValidPin(parsed.data.newPin)) {
+      response.status(400).json({ error: { code: "INVALID_PIN", message: "Enter the current PIN and matching 4 to 8 digit new PIN." } });
+      return;
+    }
+    const result = personalAccessStore.change(parsed.data.currentPin, parsed.data.newPin);
+    if (result.status !== "changed") {
+      response.status(result.status === "blocked" ? 429 : 401).json({ error: { code: result.status === "blocked" ? "PERSONAL_ACCESS_BLOCKED" : "INVALID_PIN", message: result.status === "blocked" ? "Too many incorrect attempts." : "The current PIN is incorrect." } });
+      return;
+    }
+    response.json({ changed: true });
+  });
+
+  app.post("/api/personal-access/touch", (request, response) => {
+    const token = readCookie(request.headers.cookie, "jarvis_personal_access");
+    if (!token || !personalAccessStore.touch(token)) {
+      clearPersonalAccessCookie(response);
+      response.status(423).json({ error: { code: "PERSONAL_ACCESS_LOCKED", message: "JARVIS access expired." } });
+      return;
+    }
+    setPersonalAccessCookie(response, token);
+    response.status(204).end();
+  });
+
+  app.post("/api/personal-access/lock", (request, response) => {
+    const token = readCookie(request.headers.cookie, "jarvis_personal_access");
+    if (token) personalAccessStore.revoke(token);
+    clearPersonalAccessCookie(response);
+    response.status(204).end();
   });
 
   app.post("/api/auth/register", authLimiter, async (request, response, next) => {
@@ -326,7 +542,7 @@ export function createApp(
       assistantName: z.string().trim().min(1).max(40).optional(),
       assistantPersonality: z.string().max(40).optional(),
       responseTone: z.enum(["formal", "friendly", "professional", "concise"]).optional(),
-      modelPreference: z.enum(["auto", "ollama", "gemini"]).optional(),
+      modelPreference: z.enum(["auto", "ollama", "openrouter"]).optional(),
       language: z.string().max(20).optional(),
       voiceURI: z.string().max(256).optional(),
       wakeWordEnabled: z.boolean().optional(),
@@ -401,11 +617,12 @@ export function createApp(
       return;
     }
     const parsed = z.object({
-      action: z.enum(["open_app", "open_url", "open_folder", "open_contact_chat"]),
+      action: z.enum(["open_app", "close_app", "open_url", "open_folder", "open_contact_chat"]),
       applicationId: z.string().max(40).optional(),
       url: z.string().max(2048).optional(),
       folder: z.string().max(2048).optional(),
-      phone: z.string().max(16).optional()
+      phone: z.string().max(16).optional(),
+      browserId: z.enum(["chrome", "edge"]).optional()
     }).strict().safeParse(request.body);
     if (!parsed.success) {
       response.status(400).json({ error: { code: "INVALID_DESKTOP_ACTION", message: "The desktop action is invalid." } });
@@ -432,7 +649,7 @@ export function createApp(
     try {
       response.json({
         usage: await usageStore.summarize(parsedSession.data),
-        disclaimer: "Ollama counts are provider-reported where returned. Saved avoided-token and cost figures are estimates, not executed Gemini calls."
+        disclaimer: "Ollama counts are provider-reported where returned. Saved avoided-token and cost figures are estimates, not executed OpenRouter calls."
       });
     } catch (error) {
       next(error);
@@ -556,6 +773,56 @@ export function createApp(
     }
   });
 
+  app.post("/api/chat/stream", chatLimiter, async (request, response, next) => {
+    const parsedRequest = chatRequestSchema.safeParse(request.body);
+    if (!parsedRequest.success) {
+      response.status(400).json({ error: { code: "INVALID_CHAT_REQUEST", message: parsedRequest.error.issues[0]?.message ?? "Invalid chat request." } });
+      return;
+    }
+    const preference = parsedRequest.data.provider as ModelPreference;
+    let providerId: "ollama" | "openrouter";
+    if (preference === "auto") {
+      const ollamaAvailable = ollamaService.configured && (!ollamaService.isAvailable || await ollamaService.isAvailable().catch(() => false));
+      providerId = ollamaAvailable ? "ollama" : "openrouter";
+    } else {
+      providerId = preference;
+    }
+    const service = getProviderService(providerId, openRouterService, ollamaService);
+    if (!service.configured) {
+      next(providerNotConfigured(providerId));
+      return;
+    }
+    response.setHeader("Content-Type", "text/event-stream");
+    response.setHeader("Cache-Control", "no-cache");
+    response.setHeader("Connection", "keep-alive");
+    response.flushHeaders();
+    const abortController = new AbortController();
+    request.on("aborted", () => abortController.abort());
+    try {
+      if (service.streamReply) {
+        await service.streamReply(
+          parsedRequest.data.message,
+          (chunk) => response.write(`data: ${JSON.stringify({ chunk })}\n\n`),
+          providerId === "openrouter" ? parsedRequest.data.previousInteractionId : undefined,
+          parsedRequest.data.sessionId,
+          parsedRequest.data.conversationHistory,
+          abortController.signal
+        );
+      } else {
+        const result = await service.generateReply(parsedRequest.data.message, providerId === "openrouter" ? parsedRequest.data.previousInteractionId : undefined, parsedRequest.data.sessionId, parsedRequest.data.conversationHistory);
+        response.write(`data: ${JSON.stringify({ chunk: result.reply })}\n\n`);
+      }
+      response.write(`data: ${JSON.stringify({ done: true, provider: providerId })}\n\n`);
+      response.end();
+    } catch (error) {
+      if (!response.writableEnded) {
+        const providerError = error as AIProviderError;
+        response.write(`event: error\ndata: ${JSON.stringify({ code: providerError.code ?? "STREAM_ERROR", message: providerError.message })}\n\n`);
+        response.end();
+      }
+    }
+  });
+
   app.post("/api/chat", chatLimiter, async (request, response, next) => {
     const parsedRequest = chatRequestSchema.safeParse(request.body);
     if (!parsedRequest.success) {
@@ -569,30 +836,30 @@ export function createApp(
     }
 
     const preference = parsedRequest.data.provider as ModelPreference;
-    const ollamaAvailable = preference === "auto"
-      ? ollamaService.configured
-        ? ollamaService.isAvailable
-          ? await ollamaService.isAvailable().catch(() => false)
-          : true
-        : false
-      : preference === "ollama" && ollamaService.configured;
-    const geminiAvailable = geminiService.configured;
+    const ollamaAvailable = ollamaService.configured
+      ? ollamaService.isAvailable
+        ? await ollamaService.isAvailable().catch(() => false)
+        : true
+      : false;
+    const openrouterAvailable = openRouterService.configured;
     const decision = routeModel({
       message: parsedRequest.data.message,
       preference
-    }, { ollama: ollamaAvailable, gemini: geminiAvailable });
-    if (preference === "gemini" && !geminiAvailable) {
-      next(providerNotConfigured("gemini"));
+    }, { ollama: ollamaAvailable, openrouter: openrouterAvailable });
+    if (preference === "openrouter" && !openrouterAvailable) {
+      next(providerNotConfigured("openrouter"));
       return;
     }
     if (preference === "ollama" && !ollamaAvailable) {
-      next(providerNotConfigured("ollama"));
+      next(ollamaService.configured
+        ? new AIProviderError("OLLAMA_UNAVAILABLE", "Ollama could not be reached. Start the local Ollama service and try again.", 503)
+        : providerNotConfigured("ollama"));
       return;
     }
-    if (!ollamaAvailable && !geminiAvailable) {
-      next(new GeminiServiceError(
+    if (!ollamaAvailable && !openrouterAvailable) {
+      next(new AIProviderError(
         "NO_AI_PROVIDER_AVAILABLE",
-        "Neither Ollama nor Gemini is currently available. Check provider configuration and try again.",
+        "Neither Ollama nor OpenRouter is currently available. Check provider configuration and try again.",
         503
       ));
       return;
@@ -600,7 +867,7 @@ export function createApp(
     const startedAt = Date.now();
     try {
       let activeDecision = decision;
-      let selectedProvider = getProviderService(activeDecision.provider, geminiService, ollamaService);
+      let selectedProvider = getProviderService(activeDecision.provider, openRouterService, ollamaService);
       if (!selectedProvider.configured) {
         throw providerNotConfigured(activeDecision.provider);
       }
@@ -608,34 +875,37 @@ export function createApp(
       try {
         providerResult = await selectedProvider.generateReply(
           parsedRequest.data.message,
-          activeDecision.provider === "gemini" ? parsedRequest.data.previousInteractionId : undefined,
+          activeDecision.provider === "openrouter" ? parsedRequest.data.previousInteractionId : undefined,
           parsedRequest.data.sessionId,
           parsedRequest.data.conversationHistory
         );
       } catch (error) {
-        if (activeDecision.provider === "ollama" && activeDecision.modelMode === "auto" && geminiAvailable) {
+        const failedProvider = activeDecision.provider;
+        const fallbackProvider = config.fallbackAIProvider;
+        const fallbackAvailable = fallbackProvider === "openrouter" ? openrouterAvailable : ollamaAvailable;
+        if (fallbackProvider !== activeDecision.provider && fallbackAvailable) {
           activeDecision = {
-            provider: "gemini",
-            modelMode: "auto",
-            reason: "Ollama failed for this request; Gemini was used as the controlled fallback."
+            provider: fallbackProvider,
+            modelMode: activeDecision.modelMode,
+            reason: `${selectedProvider.model} failed for this request; ${fallbackProvider} was used as configured fallback.`
           };
-          selectedProvider = geminiService;
+          selectedProvider = getProviderService(fallbackProvider, openRouterService, ollamaService);
           providerResult = await selectedProvider.generateReply(
             parsedRequest.data.message,
-            parsedRequest.data.previousInteractionId,
+            fallbackProvider === "openrouter" ? parsedRequest.data.previousInteractionId : undefined,
             parsedRequest.data.sessionId,
             parsedRequest.data.conversationHistory
           );
           usageStore.record({
             sessionId: parsedRequest.data.sessionId,
-            provider: "ollama",
-            model: ollamaService.model,
+            provider: failedProvider,
+            model: getProviderService(failedProvider, openRouterService, ollamaService).model,
             inputTokens: 0,
             outputTokens: 0,
             estimatedTokensAvoided: 0,
             estimatedCostUsd: 0,
             latencyMs: Date.now() - startedAt,
-            routingReason: "Fallback attempt from unavailable Ollama",
+            routingReason: `Fallback attempt from unavailable ${failedProvider}`,
             status: "failed",
             timestamp: new Date().toISOString()
           });
@@ -712,10 +982,10 @@ export function createApp(
       const decision = preference === "auto"
         ? routeModel({ message: parsedQuery.data.question, preference: "auto", hasImage: true }, {
             ollama: ollamaService.configured,
-            gemini: geminiService.configured
+            openrouter: openRouterService.configured
           })
         : { provider: preference, modelMode: "manual" as const, reason: `${preference} was explicitly selected.` };
-      const selectedProvider = getProviderService(decision.provider, geminiService, ollamaService);
+      const selectedProvider = getProviderService(decision.provider, openRouterService, ollamaService);
       if (!selectedProvider.analyzeImage) {
         response.status(503).json({
           error: { code: "AI_VISION_UNAVAILABLE", message: "The selected AI provider does not support image analysis." }
@@ -726,7 +996,7 @@ export function createApp(
       try {
         const result = await selectedProvider.analyzeImage(request.body, contentType, parsedQuery.data.question, parsedQuery.data.sessionId);
         if (!result.analysis.trim()) {
-          response.status(502).json({ error: { code: "GEMINI_VISION_EMPTY_RESPONSE", message: "Gemini returned no image analysis." } });
+          response.status(502).json({ error: { code: "OPENROUTER_VISION_EMPTY_RESPONSE", message: "OpenRouter returned no image analysis." } });
           return;
         }
         response.json({ analysis: result.analysis, model: result.model, provider: decision.provider, routing: { mode: decision.modelMode, reason: decision.reason } });
@@ -776,11 +1046,11 @@ export function createApp(
         message: parsed.data.message,
         preference,
         hasTools: true
-      }, { ollama: ollamaAvailable, gemini: geminiService.configured });
-      if (!geminiService.configured && !ollamaAvailable) {
-        throw providerNotConfigured(preference === "gemini" ? "gemini" : "ollama");
+      }, { ollama: ollamaAvailable, openrouter: openRouterService.configured });
+      if (!openRouterService.configured && !ollamaAvailable) {
+        throw providerNotConfigured(preference === "openrouter" ? "openrouter" : "ollama");
       }
-      const selectedProvider = getProviderService(decision.provider, geminiService, ollamaService);
+      const selectedProvider = getProviderService(decision.provider, openRouterService, ollamaService);
       if (!selectedProvider.configured) throw providerNotConfigured(decision.provider);
       const task = await agentEngine.startTask(
         parsed.data.sessionId,
@@ -931,7 +1201,7 @@ export function createApp(
       return;
     }
 
-    if (error instanceof GeminiServiceError) {
+    if (error instanceof AIProviderError) {
       if (error.retryAt !== undefined) {
         response.setHeader("Retry-After", String(Math.max(0, Math.ceil((error.retryAt - Date.now()) / 1000))));
       }
@@ -961,7 +1231,9 @@ export function createApp(
     }
 
     console.error("[api] Unhandled request error", {
-      name: error instanceof Error ? error.name : "UnknownError"
+      name: error instanceof Error ? error.name : "UnknownError",
+      message: error instanceof Error ? error.message : undefined,
+      code: error && typeof error === "object" && "code" in error ? String(error.code) : undefined
     });
     response.status(500).json({
       error: {
@@ -989,6 +1261,14 @@ function readCookie(cookieHeader: string | undefined, name: string) {
 
 function setSessionCookie(response: Response, sessionId: string) {
   response.setHeader("Set-Cookie", `${sessionCookieName()}=${sessionId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${config.nodeEnv === "production" ? "; Secure" : ""}`);
+}
+
+function setPersonalAccessCookie(response: Response, token: string) {
+  response.setHeader("Set-Cookie", `jarvis_personal_access=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300${config.nodeEnv === "production" ? "; Secure" : ""}`);
+}
+
+function clearPersonalAccessCookie(response: Response) {
+  response.setHeader("Set-Cookie", `jarvis_personal_access=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.nodeEnv === "production" ? "; Secure" : ""}`);
 }
 
 function clearSessionCookie(response: Response) {
@@ -1032,31 +1312,60 @@ function hasImageSignature(image: Buffer, contentType: string) {
 
 function getProviderService(
   provider: AIProviderId,
-  geminiService: GeminiProvider,
-  ollamaService: GeminiProvider
+  openRouterService: AIProvider,
+  ollamaService: AIProvider
 ) {
-  return provider === "gemini" ? geminiService : ollamaService;
+  return provider === "openrouter" ? openRouterService : ollamaService;
+}
+
+async function checkProviderHealth(service: AIProvider) {
+  if (!service.configured) {
+    return { status: "Disconnected", message: "Provider is not configured." };
+  }
+  if (!service.isAvailable) {
+    return { status: "Disconnected", message: "Provider does not expose a connectivity check." };
+  }
+  try {
+    if (!(await service.isAvailable())) {
+      return { status: "Disconnected", message: "Provider endpoint is unreachable or rejected the configured credentials." };
+    }
+    if (service.isModelAvailable && !(await service.isModelAvailable())) {
+      return { status: "Model unavailable", message: `Model "${service.model}" is not available from the provider.` };
+    }
+    return { status: "Connected" };
+  } catch (error) {
+    return {
+      status: "Disconnected",
+      message: error instanceof Error ? error.message.slice(0, 300) : "Provider health check failed."
+    };
+  }
+}
+
+function statusError(error: unknown) {
+  return error instanceof Error && error.message.trim()
+    ? error.message.slice(0, 300)
+    : "The SQLite memory store could not be queried.";
 }
 
 function providerNotConfigured(provider: AIProviderId) {
-  return new GeminiServiceError(
-    provider === "gemini" ? "GEMINI_NOT_CONFIGURED" : "OLLAMA_NOT_CONFIGURED",
-    provider === "gemini"
-      ? "Gemini is not configured. Select Ollama or configure the backend Gemini key."
+  return new AIProviderError(
+    provider === "openrouter" ? "OPENROUTER_NOT_CONFIGURED" : "OLLAMA_NOT_CONFIGURED",
+    provider === "openrouter"
+      ? "OpenRouter is not configured. Select Ollama or configure the backend OpenRouter key."
       : "Ollama is not configured. Start the local Ollama service and configure a model.",
     503
   );
 }
 
-function createAgentAIAdapter(geminiService: GeminiProvider, ollamaService: GeminiProvider): AgentAI {
-  const providerService = (provider: AIProviderId = "ollama") => getProviderService(provider, geminiService, ollamaService);
-  const unsupported = (provider: AIProviderId, feature: string) => new GeminiServiceError(
+function createAgentAIAdapter(openRouterProvider: () => AIProvider, ollamaProvider: () => AIProvider): AgentAI {
+  const providerService = (provider: AIProviderId = "ollama") => getProviderService(provider, openRouterProvider(), ollamaProvider());
+  const unsupported = (provider: AIProviderId, feature: string) => new AIProviderError(
     `${provider.toUpperCase()}_${feature.toUpperCase()}_UNAVAILABLE`,
-    `${feature} is unavailable with ${provider}. Select Gemini before starting this task to use that capability.`,
+    `${feature} is unavailable with ${provider}. Select OpenRouter before starting this task to use that capability.`,
     503
   );
   return {
-    planTask(request, tools, previousInteractionId, requestScope, provider = "ollama", conversationHistory) {
+    planTask(request, tools, previousInteractionId, requestScope, provider = "ollama", conversationHistory, validatePlan?: AgentPlanValidator) {
       const selected = providerService(provider);
       if (!selected.planTask) throw unsupported(provider, "task planning");
       const availableTools = provider === "ollama"
@@ -1065,10 +1374,11 @@ function createAgentAIAdapter(geminiService: GeminiProvider, ollamaService: Gemi
       return selected.planTask(
         request,
         availableTools,
-        provider === "gemini" ? previousInteractionId : undefined,
+        provider === "openrouter" ? previousInteractionId : undefined,
         requestScope,
         provider,
-        conversationHistory
+        conversationHistory,
+        validatePlan
       ).then((plan) => {
         const availableToolIds = new Set(availableTools.map((tool) => tool.id));
         if (plan.steps.some((step) => !availableToolIds.has(step.toolId))) {
@@ -1080,7 +1390,7 @@ function createAgentAIAdapter(geminiService: GeminiProvider, ollamaService: Gemi
     generateTaskResponse(request, results, previousInteractionId, requestScope, provider = "ollama", conversationHistory) {
       const selected = providerService(provider);
       if (!selected.generateTaskResponse) throw unsupported(provider, "task responses");
-      return selected.generateTaskResponse(request, results, provider === "gemini" ? previousInteractionId : undefined, requestScope, provider, conversationHistory);
+      return selected.generateTaskResponse(request, results, provider === "openrouter" ? previousInteractionId : undefined, requestScope, provider, conversationHistory);
     },
     generateArtifactContent(request, results, requestScope, provider = "ollama", conversationHistory) {
       const selected = providerService(provider);

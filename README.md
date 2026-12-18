@@ -2,6 +2,14 @@
 
 ## Phase 2 implementation status
 
+## Live weather workspace
+
+- The backend exposes `GET /api/weather?city=<city>` and `GET /api/weather?latitude=<lat>&longitude=<lon>`.
+- Weather and city geocoding use live Open-Meteo APIs; no API key is required for the current integration.
+- Coordinate requests may use OpenStreetMap Nominatim for reverse geocoding; exact coordinates are not returned to the weather UI.
+- The frontend includes a dedicated Weather workspace with browser geolocation and manual city search.
+- Live geocoding and forecast availability were checked directly against Open-Meteo. Browser permission and end-to-end backend delivery still require manual verification.
+
 - Cost-aware AUTO, Ollama, and Gemini routing is implemented.
 - Registration, login, logout, HTTP-only sessions, password hashing, account preferences, and desktop device pairing endpoints are implemented.
 - The account implementation uses a local SQLite store for development and a Neon/PostgreSQL migration is provided under `database/migrations/`.
@@ -107,8 +115,13 @@ Vite runs on port `5173` and proxies `/api` to the backend at `127.0.0.1:3000`. 
 
 - The microphone button uses the browser's Speech Recognition API when available. Grant microphone permission and use a supported browser; speech recognition may also depend on a browser-provided online service. Recognition errors and an empty/no-speech result are surfaced in the chat, and typed messages remain available.
 - Successful microphone requests are transcribed and sent through the same `/api/agent/tasks` workflow as typed messages. By default, completed replies to voice requests are spoken automatically; use Settings to disable this, select a speech language or installed browser voice, and preview or stop speech.
-- Voice preferences are stored in this browser. The configured wake phrase is only a saved preference for a future detector integration. There is no wake-word engine or background microphone listening in this build.
+- Voice preferences are stored in this browser. Optional wake-phrase listening uses the browser's Speech Recognition implementation and detects the configured phrase locally in recognized text. Wake detection does not send text or audio to Ollama/AI generation. Browser implementations may use an online recognition service, so this is not guaranteed to be offline or private; continuous listening stops while the tab is hidden.
+- Speech settings include voice selection, speed, volume, mute, continuous conversation, microphone selection, listening timeout, and wake-phrase enablement.
 - Text-to-speech uses browser speech synthesis. If unavailable, the response remains readable and the interface reports the playback failure.
+- Voice environment defaults are `VOICE_WAKE_ENGINE=browser`, `VOICE_RECOGNITION_MODE=browser`, and `VOICE_RECOGNITION_FALLBACK=manual`. `VOICE_WAKE_ENGINE=local` is reserved for a separately implemented local wake service; setting a URL does not itself provide an offline wake-word model.
+- Unsupported browser recognition can use the local Whisper fallback configured by `VITE_VOICE_WHISPER_URL`; if unavailable, typed-message/manual input remains the fallback.
+- Offline/local wake hardware-device matrices and end-to-end sensitive-command/security tests require manual verification and must not be reported as complete solely from configuration.
+- Run `npm run voice:download`, then `npm run voice:local` for the local openWakeWord/Faster-Whisper service. See [VOICE_VERIFICATION.md](VOICE_VERIFICATION.md) for the browser/hardware and security test matrix.
 - A full voice-to-agent test requires microphone permission, a browser with Speech Recognition support, and a running Ollama service or an explicitly selected Gemini provider.
 
 ## Provider and conversation behavior

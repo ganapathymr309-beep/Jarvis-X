@@ -10,6 +10,7 @@ import type { AgentTaskStore } from "./store.js";
 import { assertSafeMemoryContent, memoryKindSchema } from "./memory-store.js";
 import type { MemoryStore } from "./memory-store.js";
 import { renderDocumentPdf, renderResearchPdf } from "./report-renderer.js";
+import { APPLICATION_IDS, executeDesktopAction } from "../desktop-action-engine.js";
 
 const dataDirectory = resolve(fileURLToPath(new URL("../../../data/", import.meta.url)));
 const artifactDirectory = resolve(dataDirectory, "agent-artifacts");
@@ -151,9 +152,76 @@ export function createAgentToolRegistry(
 
   registry.register({
     descriptor: {
+      id: "open_application",
+      name: "Open application",
+      description: "Open an approved application on the Windows laptop.",
+      inputDescription: '{"applicationId":"whatsapp"}',
+      requiresApproval: false,
+      permissionRequirements: ["Only open applications from the approved Windows application registry."]
+    },
+    schema: z.object({
+      applicationId: z.enum(APPLICATION_IDS)
+    }).strict(),
+    retrySafe: true,
+    async execute(input) {
+      return executeDesktopAction({ action: "open_app", applicationId: input.applicationId });
+    },
+    async verify(result) {
+      return z.object({
+        succeeded: z.boolean(),
+        message: z.string()
+      }).passthrough().safeParse(result).success;
+    }
+  });
+
+  registry.register({
+    descriptor: {
+      id: "close_application",
+      name: "Close application",
+      description: "Close an approved application after explicit operator approval.",
+      inputDescription: '{"applicationId":"notepad"}',
+      requiresApproval: true,
+      permissionRequirements: ["Only close applications from the approved Windows application registry.", "Explicit approval is required before closing."]
+    },
+    schema: z.object({
+      applicationId: z.enum(APPLICATION_IDS)
+    }).strict(),
+    retrySafe: false,
+    async execute(input) {
+      return executeDesktopAction({ action: "close_app", applicationId: input.applicationId });
+    },
+    async verify(result) {
+      return z.object({ succeeded: z.boolean(), message: z.string() }).passthrough().safeParse(result).success;
+    }
+  });
+
+  registry.register({
+    descriptor: {
+      id: "open_website",
+      name: "Open website",
+      description: "Open an HTTPS/HTTP website in an approved browser.",
+      inputDescription: '{"url":"https://youtube.com","browserId":"chrome"}',
+      requiresApproval: false,
+      permissionRequirements: ["Only approved browser identifiers may be used.", "Only HTTP(S) URLs are accepted."]
+    },
+    schema: z.object({
+      url: z.string().url().refine((url) => ["http:", "https:"].includes(new URL(url).protocol)),
+      browserId: z.enum(["chrome", "edge"]).optional()
+    }).strict(),
+    retrySafe: true,
+    async execute(input) {
+      return executeDesktopAction({ action: "open_url", url: input.url, browserId: input.browserId });
+    },
+    async verify(result) {
+      return z.object({ succeeded: z.boolean(), message: z.string() }).passthrough().safeParse(result).success;
+    }
+  });
+
+  registry.register({
+    descriptor: {
       id: "web_search",
       name: "Web search",
-      description: "Search the live web using Gemini Google Search grounding and return the grounded answer with source citations.",
+      description: "Search the live web using the configured provider and return grounded answers with source citations.",
       inputDescription: '{"query":"current topic to search","maxResults":5}',
       requiresApproval: false,
       permissionRequirements: ["External Google Search request; query is sent to Google."]
@@ -413,10 +481,10 @@ export function createAgentToolRegistry(
     descriptor: {
       id: "file_read",
       name: "File reading",
-      description: "Read a supported text document by fileId returned by File search. Always requires approval so the exact content can be reviewed before it is sent to Gemini.",
+      description: "Read a supported text document by fileId returned by File search. Always requires approval so the exact content can be reviewed before it is sent to the AI provider.",
       inputDescription: '{"fileId":"approved-1:reports/project-report.md"}; for a previous search result use "{{step-1.result.results.0.fileId}}". Do not invent file IDs.',
       requiresApproval: true,
-      permissionRequirements: ["Read up to 12,000 characters from a supported text file in an approved directory.", "Explicit operator approval is required before file contents are returned to Gemini."]
+      permissionRequirements: ["Read up to 12,000 characters from a supported text file in an approved directory.", "Explicit operator approval is required before file contents are returned to the AI provider."]
     },
     schema: readFileInput,
     retrySafe: false,
@@ -425,7 +493,7 @@ export function createAgentToolRegistry(
       return { fileId: input.fileId, content: file.content };
     },
     approvalDetail(input) {
-      return `Read "${input.fileId}" and send the displayed content to Gemini for this task.`;
+      return `Read "${input.fileId}" and send the displayed content to the AI provider for this task.`;
     },
     async execute(input) {
       if (input.content === undefined) throw new Error("The file contents were not prepared for approval.");

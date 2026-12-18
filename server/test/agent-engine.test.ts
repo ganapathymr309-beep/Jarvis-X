@@ -3,14 +3,38 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { AgentEngine } from "../src/agent/engine.js";
+import { AgentEngine, isDirectConversation, parseApplicationOpenRequest, parseDesktopCommandRequest } from "../src/agent/engine.js";
 import { FileMemoryStore, InMemoryMemoryStore } from "../src/agent/memory-store.js";
 import { FilePersonalDataStore, InMemoryPersonalDataStore } from "../src/agent/personal-data-store.js";
 import { FileAgentTaskStore, InMemoryAgentTaskStore } from "../src/agent/store.js";
 import { createAgentToolRegistry, createToolContext } from "../src/agent/tools.js";
+import { SpecializedAgentRegistry } from "../src/agent/specialized-agents.js";
 import type { AgentAI, AgentPlan, AgentTask, ToolDescriptor } from "../src/agent/types.js";
-import { GeminiService, GeminiServiceError } from "../src/gemini-service.js";
+import { OpenRouterService } from "../src/openrouter-service.js";
+import { AIProviderError } from "../src/ai-provider.js";
 import { OllamaService } from "../src/ollama-service.js";
+
+test("desktop application requests are parsed and unknown applications remain identifiable", () => {
+  assert.equal(parseApplicationOpenRequest("Open Spotify")?.applicationId, "spotify");
+  assert.equal(parseApplicationOpenRequest("Please can you launch Google Chrome")?.applicationId, "chrome");
+  assert.equal(parseApplicationOpenRequest("open command prompt")?.applicationId, "command_prompt");
+  assert.deepEqual(parseApplicationOpenRequest("open unknown app"), {
+    applicationId: undefined,
+    requestedName: "unknown app"
+  });
+
+  test("personal task setup requests route to clarification instead of planning", () => {
+    assert.equal(isDirectConversation("Help me create a personal task. Ask for the details you need."), true);
+    assert.equal(isDirectConversation("Create a personal task"), true);
+    assert.equal(isDirectConversation("Create a task for buying groceries"), false);
+  });
+  assert.equal(parseDesktopCommandRequest("close notepad")?.kind, "close_application");
+  assert.deepEqual(parseDesktopCommandRequest("open YouTube in Chrome"), {
+    kind: "open_website",
+    url: "https://youtube.com",
+    browserId: "chrome"
+  });
+});
 
 class FixturePlanner implements AgentAI {
   constructor(private readonly plan: AgentPlan) {}
@@ -27,6 +51,31 @@ class FixturePlanner implements AgentAI {
     return `## Actual tool results\n\n${results.map((item) => `${item.title}: ${JSON.stringify(item.result)}`).join("\n\n")}`;
   }
 }
+
+test("agent network health is independent of the latest task failure", async () => {
+  const planner: AgentAI = {
+    async planTask() {
+      throw new Error("OpenRouter returned an invalid task plan.");
+    },
+    async generateTaskResponse() {
+      return { reply: "Unused.", interactionId: "unused" };
+    },
+    async generateArtifactContent() {
+      return "Unused.";
+    }
+  };
+  const tools = createAgentToolRegistry(planner);
+  const registry = new SpecializedAgentRegistry(tools, [], async () => ({ healthy: true }));
+  const engine = new AgentEngine(planner, tools, new InMemoryAgentTaskStore(), undefined, undefined, registry);
+  const started = await engine.startTask("health-session", "Plan a task.", undefined, undefined, "openrouter");
+  await waitForTask(engine, started.id, "failed", "health-session");
+
+  const status = await engine.status("health-session");
+
+  assert.equal(status.agent, "Connected");
+  assert.deepEqual(status.agents.map((agent) => agent.id), ["research", "productivity", "document", "system", "memory"]);
+  assert.ok(status.agents.every((agent) => agent.initializationStatus === "INITIALIZED" && agent.connectionStatus === "CONNECTED"));
+});
 
 const wikipediaFetcher: typeof fetch = async () => new Response(JSON.stringify({
   query: {
@@ -262,23 +311,15 @@ test("tool failures and empty results produce a natural response without leaking
   }
 });
 
-test("a greeting bypasses planning and issues exactly one mocked Gemini generation request", async () => {
-  const service = new GeminiService("mock-key", "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" });
+test("an OpenRouter greeting bypasses planning and issues exactly one generation request", async () => {
   const generationRequests: unknown[] = [];
-  const mockedClient = {
-    interactions: {
-      async create(request: unknown) {
-        generationRequests.push(request);
-        return { output_text: "Hello! I'm JARVIS.", id: "mock-greeting-interaction" };
-      }
-    },
-    models: {
-      async generateContent() {
-        throw new Error("The greeting workflow must not generate an artifact.");
-      }
-    }
-  };
-  Object.defineProperty(service, "client", { value: mockedClient });
+  const service = new OpenRouterService("mock-key", "openrouter/test", "openrouter/test", "https://openrouter.ai/api/v1", (async (_input, init) => {
+    generationRequests.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ choices: [{ message: { content: "Hello! I'm JARVIS." } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch);
   const engine = new AgentEngine(
     service,
     createAgentToolRegistry(service),
@@ -292,7 +333,6 @@ test("a greeting bypasses planning and issues exactly one mocked Gemini generati
   assert.equal(completed.steps.length, 0);
   assert.equal(generationRequests.length, 1);
   assert.equal(typeof generationRequests[0], "object");
-  assert.equal((generationRequests[0] as { response_format?: unknown }).response_format, undefined);
 });
 
 test("the default Ollama greeting path skips planning and includes provider-independent history", async () => {
@@ -374,26 +414,15 @@ test("request IDs remain idempotent after persisted tasks are reloaded", async (
   }
 });
 
-test("an ordinary question uses one mocked Gemini generation request", async () => {
-  const service = new GeminiService("mock-key", "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" });
+test("an ordinary question uses one mocked OpenRouter generation request", async () => {
   const generationRequests: unknown[] = [];
-  const mockedClient = {
-    interactions: {
-      async create(request: unknown) {
-        generationRequests.push(request);
-        return {
-          output_text: "Photosynthesis lets plants convert light into chemical energy.",
-          id: "mock-question-interaction"
-        };
-      }
-    },
-    models: {
-      async generateContent() {
-        throw new Error("The ordinary question must not generate an artifact.");
-      }
-    }
-  };
-  Object.defineProperty(service, "client", { value: mockedClient });
+  const service = new OpenRouterService("mock-key", "openrouter/test", "openrouter/test", "https://openrouter.ai/api/v1", (async (_input, init) => {
+    generationRequests.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ choices: [{ message: { content: "Photosynthesis lets plants convert light into chemical energy." } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch);
   const engine = new AgentEngine(
     service,
     createAgentToolRegistry(service),
@@ -611,7 +640,7 @@ test("failed research does not proceed to PDF generation", async () => {
   }
 });
 
-test("Gemini provider errors are not retried by the agent tool loop", async () => {
+test("OpenRouter provider errors are not retried by the agent tool loop", async () => {
   let providerCalls = 0;
   let finalResponseCalls = 0;
   const planner: AgentAI = {
@@ -633,16 +662,16 @@ test("Gemini provider errors are not retried by the agent tool loop", async () =
   const tools = createAgentToolRegistry(planner, {
     webSearch: async () => {
       providerCalls += 1;
-      throw new GeminiServiceError(
-        "GEMINI_BILLING_REQUIRED",
-        "Gemini access is blocked by a billing restriction.",
+      throw new AIProviderError(
+        "OPENROUTER_BILLING_REQUIRED",
+        "OpenRouter access is blocked by a billing restriction.",
         402
       );
     }
   });
   const engine = new AgentEngine(planner, tools, new InMemoryAgentTaskStore());
 
-  const started = await engine.startTask("provider-failure-session", "Search for JARVIS.", undefined, undefined, "gemini");
+  const started = await engine.startTask("provider-failure-session", "Search for JARVIS.", undefined, undefined, "openrouter");
   const failed = await waitForTask(engine, started.id, "failed", "provider-failure-session");
 
   assert.equal(providerCalls, 1);

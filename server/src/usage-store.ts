@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 
 export type UsageRecord = {
   sessionId: string;
-  provider: "ollama" | "gemini";
+  provider: "ollama" | "openrouter";
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -22,12 +22,45 @@ export class UsageStore {
   constructor(databasePath = resolve(process.cwd(), "data", "jarvis-usage.sqlite")) {
     if (databasePath !== ":memory:") mkdirSync(dirname(resolve(databasePath)), { recursive: true });
     this.database = new DatabaseSync(databasePath);
+    const legacySchema = this.database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'model_usage'"
+    ).get() as { sql?: string } | undefined;
+    if (legacySchema?.sql?.includes("'gemini'") && !legacySchema.sql.includes("'openrouter'")) {
+      this.database.exec(`
+        ALTER TABLE model_usage RENAME TO model_usage_legacy;
+        CREATE TABLE model_usage (
+          id INTEGER PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL CHECK(provider IN ('ollama', 'openrouter')),
+          model TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_tokens_avoided INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_usd REAL NOT NULL DEFAULT 0,
+          latency_ms INTEGER NOT NULL DEFAULT 0,
+          routing_reason TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('succeeded', 'failed')),
+          timestamp TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO model_usage (
+          id, session_id, provider, model, input_tokens, output_tokens,
+          estimated_tokens_avoided, estimated_cost_usd, latency_ms,
+          routing_reason, status, timestamp
+        )
+        SELECT id, session_id,
+          CASE WHEN provider = 'ollama' THEN 'ollama' ELSE 'openrouter' END,
+          model, input_tokens, output_tokens, estimated_tokens_avoided,
+          estimated_cost_usd, latency_ms, routing_reason, status, timestamp
+        FROM model_usage_legacy WHERE provider IN ('ollama', 'gemini');
+        DROP TABLE model_usage_legacy;
+      `);
+    }
     this.database.exec(`
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS model_usage (
         id INTEGER PRIMARY KEY,
         session_id TEXT NOT NULL,
-        provider TEXT NOT NULL CHECK(provider IN ('ollama', 'gemini')),
+        provider TEXT NOT NULL CHECK(provider IN ('ollama', 'openrouter')),
         model TEXT NOT NULL,
         input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -64,10 +97,10 @@ export class UsageStore {
     const totals = this.database.prepare(`
       SELECT
         COUNT(*) AS requests,
-        SUM(CASE WHEN provider = 'gemini' AND status = 'succeeded' THEN 1 ELSE 0 END) AS geminiRequests,
         SUM(CASE WHEN provider = 'ollama' AND status = 'succeeded' THEN 1 ELSE 0 END) AS ollamaRequests,
-        SUM(CASE WHEN status = 'succeeded' AND provider = 'gemini' THEN input_tokens ELSE 0 END) AS geminiInputTokens,
-        SUM(CASE WHEN status = 'succeeded' AND provider = 'gemini' THEN output_tokens ELSE 0 END) AS geminiOutputTokens,
+        SUM(CASE WHEN provider = 'openrouter' AND status = 'succeeded' THEN 1 ELSE 0 END) AS openrouterRequests,
+        SUM(CASE WHEN status = 'succeeded' AND provider = 'openrouter' THEN input_tokens ELSE 0 END) AS openrouterInputTokens,
+        SUM(CASE WHEN status = 'succeeded' AND provider = 'openrouter' THEN output_tokens ELSE 0 END) AS openrouterOutputTokens,
         SUM(CASE WHEN status = 'succeeded' AND provider = 'ollama' THEN input_tokens ELSE 0 END) AS ollamaInputTokens,
         SUM(CASE WHEN status = 'succeeded' AND provider = 'ollama' THEN output_tokens ELSE 0 END) AS ollamaOutputTokens,
         SUM(CASE WHEN status = 'succeeded' THEN estimated_tokens_avoided ELSE 0 END) AS estimatedTokensAvoided,
@@ -85,7 +118,7 @@ export class UsageStore {
     `).all(...args) as Array<Record<string, string | number>>;
     return {
       ...totals,
-      geminiTotalTokens: (totals.geminiInputTokens ?? 0) + (totals.geminiOutputTokens ?? 0),
+      openrouterTotalTokens: (totals.openrouterInputTokens ?? 0) + (totals.openrouterOutputTokens ?? 0),
       ollamaTotalTokens: (totals.ollamaInputTokens ?? 0) + (totals.ollamaOutputTokens ?? 0),
       metricsAre: "actual-where-provider-reports-them-estimates-otherwise",
       recent

@@ -59,7 +59,7 @@ test("Ollama planner keeps every supported tool and its policy metadata in compa
   assert.equal(plan.title, "Answer directly");
   assert.equal(plan.steps.length, 0);
   assert.equal(plan.response, "Ollama can run models locally.");
-  assert.equal(supportedTools.length, 13);
+  assert.equal(supportedTools.length, 16);
   assert.equal(requestBody?.model, "test-model");
   assert.equal(requestBody?.format, "json");
   assert.equal(requestBody?.stream, false);
@@ -69,7 +69,7 @@ test("Ollama planner keeps every supported tool and its policy metadata in compa
   const toolsLine = prompt.split("\n\n").find((line) => line.startsWith("Available tools (keys: "));
   assert.ok(toolsLine);
   const compactTools = JSON.parse(toolsLine.slice(toolsLine.lastIndexOf(": ") + 2)) as CompactTool[];
-  assert.equal(compactTools.length, 13);
+  assert.equal(compactTools.length, 16);
   assert.ok(JSON.stringify(compactTools).length < JSON.stringify(supportedTools).length);
 
   for (const source of supportedTools) {

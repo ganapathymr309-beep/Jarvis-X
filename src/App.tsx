@@ -2,9 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent } from "react";
 import { loadVoiceSettings } from "./voice/config";
 import type { VoiceSettings } from "./voice/config";
+import { microphoneStatusFromError, microphoneStatusFromPermission } from "./voice/microphone";
+import type { MicrophoneStatus } from "./voice/microphone";
+import { readChatEventStream } from "./chat-stream";
 
 type OrbState = "idle" | "listening" | "thinking" | "processing" | "executing" | "approval" | "paused" | "success" | "speaking" | "error";
-type AIProviderId = "auto" | "ollama" | "gemini";
+type AIProviderId = "auto" | "ollama" | "openrouter";
 type UserAccount = { id: string; name: string; email: string };
 type PersonalPreferences = {
   theme: string;
@@ -49,6 +52,12 @@ type AgentMissionState = {
   description: string;
   toolIds: string[];
   status: string;
+  initializationStatus?: "INITIALIZING" | "INITIALIZED";
+  connectionStatus?: "CONNECTED" | "OFFLINE";
+  executionStatus?: "IDLE" | "RUNNING" | "COMPLETED" | "FAILED";
+  lastHeartbeat?: string;
+  lastSuccessfulExecution?: string;
+  lastError?: string;
   assignedTasks: Array<{ taskId: string; taskTitle: string; stepId: string; stepTitle: string; status: string }>;
   recentOutput?: string;
   recentError?: string;
@@ -87,23 +96,35 @@ type AgentTask = {
   createdAt: string;
   updatedAt: string;
 };
-type ResearchResult = {
-  query: string;
-  researchedAt: string;
-  executiveSummary: string;
-  sources: Array<{ id: string; title: string; url: string; summary: string; sourcedFacts: string[] }>;
-  comparison: Array<{ dimension: string; observations: Array<{ sourceId: string; statement: string }> }>;
-  analysis: string[];
-  estimates: Array<{ label: string; value: string; assumptions: string[]; sourceIds: string[] }>;
-  retrievalWarnings: Array<{ title: string; url: string; status: string }>;
+type SystemMetrics = {
+  capturedAt: string;
+  platform: string;
+  hostname: string;
+  cpu: { usagePercent: number; cores: number; model: string };
+  memory: { usedBytes: number; freeBytes: number; totalBytes: number; usagePercent: number };
+  disk: { drive: string; usedBytes: number; freeBytes: number; totalBytes: number; usagePercent: number } | null;
+  battery: { percent: number; pluggedIn: boolean; charging: boolean; statusCode: number } | null;
+  network: Array<{ name: string; address: string; family: string }>;
+  uptimeSeconds: number;
 };
+function desktopResultDetails(step: AgentStep) {
+  if (!["open_application", "close_application", "open_website"].includes(step.toolId) || typeof step.result !== "object" || step.result === null) return null;
+  const result = step.result as Record<string, unknown>;
+  return {
+    succeeded: result.succeeded === true,
+    message: typeof result.message === "string" ? result.message : undefined,
+    applicationId: typeof step.input.applicationId === "string" ? step.input.applicationId : undefined,
+    url: typeof step.input.url === "string" ? step.input.url : undefined,
+    intent: step.toolId === "open_application" ? "OPEN APPLICATION" : step.toolId === "close_application" ? "CLOSE APPLICATION" : "OPEN WEBSITE"
+  };
+}
 type Task = AgentTask;
 type StatusPayload = {
   providers?: {
-    ollama?: { status?: string; model?: string };
-    gemini?: { status?: string; model?: string };
+    ollama?: { status?: string; model?: string; error?: string };
+    openrouter?: { status?: string; model?: string; error?: string };
   };
-  gemini?: string | {
+  openrouter?: string | {
     status?: string;
     connected?: boolean;
     model?: string;
@@ -122,7 +143,7 @@ type StatusPayload = {
     };
   };
   defaultProvider?: AIProviderId;
-  memory?: string | { status?: string; connected?: boolean; savedCount?: number };
+  memory?: string | { status?: string; connected?: boolean; scope?: string; error?: string; savedCount?: number };
   agent?: string | { status?: string; state?: string };
   currentTask?: string;
   currentStep?: string;
@@ -135,6 +156,13 @@ type StatusPayload = {
   memories?: SavedMemoryItem[];
   approvals?: Approval[];
   tasks?: Task[];
+  voice?: {
+    wakeEngine?: "browser" | "local" | "disabled";
+    recognitionMode?: "browser" | "manual";
+    fallback?: "manual" | "disabled";
+    localWakeUrlConfigured?: boolean;
+    localWakeReady?: boolean;
+  };
 };
 type SpeechResultEvent = { results: ArrayLike<ArrayLike<{ transcript: string }>> };
 type SpeechRecognizer = {
@@ -147,6 +175,7 @@ type SpeechRecognizer = {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 };
 
 declare global {
@@ -158,7 +187,7 @@ declare global {
 
 const HISTORY_KEY = "jarvis.session.messages";
 const SESSION_KEY = "jarvis.session.id";
-const INTERACTION_PREFIX = "jarvis.gemini.interaction";
+const INTERACTION_PREFIX = "jarvis.openrouter.interaction";
 const PROVIDER_KEY = "jarvis.ai.provider";
 const API_KEY = "jarvis.api.base";
 const VOICE_SETTINGS_KEY = "jarvis.voice.settings";
@@ -187,10 +216,10 @@ const navigation = [
   { label: "Home", title: "Command Center", icon: "home", group: "Command" },
   { label: "AI Assistant", title: "AI Chat", icon: "chat", group: "Command" },
   { label: "Missions", title: "Mission Control", icon: "mission", group: "Command" },
-  { label: "Research", title: "Research Lab", icon: "research", group: "Intelligence" },
   { label: "Vision", title: "Computer Vision", icon: "vision", group: "Intelligence" },
   { label: "Memory", title: "Memory Vault", icon: "memory", group: "Intelligence" },
   { label: "Task Manager", title: "Task Manager", icon: "tasks", group: "Operations" },
+  { label: "System Dashboard", title: "System Dashboard", icon: "dashboard", group: "System" },
   { label: "Settings", title: "System Settings", icon: "settings", group: "System" }
 ];
 
@@ -198,21 +227,21 @@ const pageMastheads: Record<string, { scope: string; index: string }> = {
   Home: { scope: "COMMAND DECK / LIVE SYSTEMS", index: "01" },
   "AI Assistant": { scope: "VOICE & TEXT / CURRENT SESSION", index: "02" },
   Missions: { scope: "ORCHESTRATION / EXECUTION LOG", index: "03" },
-  Research: { scope: "INTELLIGENCE / SOURCE WORKFLOW", index: "04" },
   Vision: { scope: "VISUAL ANALYSIS / SHARED FRAME", index: "05" },
   Memory: { scope: "MEMORY VAULT / CONSENT-GATED", index: "06" },
   "Task Manager": { scope: "PRODUCTIVITY / TASK LEDGER", index: "07" },
-  Settings: { scope: "SYSTEM / LOCAL CONFIGURATION", index: "08" }
+  "System Dashboard": { scope: "SYSTEM / LIVE TELEMETRY", index: "08" },
+  Settings: { scope: "SYSTEM / LOCAL CONFIGURATION", index: "09" }
 };
 
 const navigationIconPaths: Record<string, string> = {
   home: "M3 10.5 12 3l9 7.5M5 9v11h14V9M9 20v-6h6v6",
   chat: "M4 5h16v11H8l-4 4zM8 9h8M8 12h5",
   mission: "M4 18h4l3-12 3 12 2-7h4",
-  research: "M10.8 4.5a6.3 6.3 0 1 0 0 12.6 6.3 6.3 0 0 0 0-12.6ZM15.4 15.4 21 21",
   vision: "M2.5 12s3.4-6.2 9.5-6.2 9.5 6.2 9.5 6.2-3.4 6.2-9.5 6.2S2.5 12 2.5 12Zm6.5 0a3 3 0 1 0 6 0 3 3 0 0 0-6 0Z",
   memory: "M5 3.5h11l3 3v14H5zM16 3.5v4h3M8.5 12h7M8.5 15.5h7",
   tasks: "M5 5h15M5 12h15M5 19h15M2.5 5h.01M2.5 12h.01M2.5 19h.01",
+  dashboard: "M3 13h18M5 13V6h14v7M8 17h8M10 17v3M14 17v3",
   settings: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M8 16v4"
 };
 
@@ -221,7 +250,6 @@ function NavigationIcon({ name }: { name: string }) {
 }
 
 const suggestions = [
-  { title: "Research a topic", prompt: "Research ", icon: "⌕" },
   { title: "Find a quick answer", prompt: "Give me a concise answer to: ", icon: "✳" },
   { title: "Plan my day", prompt: "Help me plan my day.", icon: "◷" }
 ];
@@ -238,7 +266,7 @@ function serviceLabel(value: StatusPayload[keyof StatusPayload] | undefined) {
 
 function selectedProviderStatus(status: StatusPayload | null, provider: AIProviderId) {
   if (provider === "auto") return "Auto routing";
-  return status?.providers?.[provider]?.status ?? "Configured";
+  return status?.providers?.[provider]?.status ?? "Not reported";
 }
 
 function selectedProviderModel(status: StatusPayload | null, provider: AIProviderId) {
@@ -250,7 +278,7 @@ function stateClass(value: string) {
   if (normalized.includes("not configured")) return "bad";
   if (["connected", "online", "ready", "complete", "completed", "active", "idle", "success"].some((word) => normalized.includes(word))) return "good";
   if (["error", "failed", "disconnected", "offline", "denied"].some((word) => normalized.includes(word))) return "bad";
-  if (["thinking", "processing", "running", "pending", "listening"].some((word) => normalized.includes(word))) return "warm";
+  if (["thinking", "processing", "running", "pending", "listening", "permission needed", "initializing"].some((word) => normalized.includes(word))) return "warm";
   return "unknown";
 }
 
@@ -267,61 +295,6 @@ function upsertTask(tasks: AgentTask[], task: AgentTask) {
 function artifactDownloadPath(value: unknown) {
   if (!value || typeof value !== "object" || !("downloadUrl" in value) || typeof value.downloadUrl !== "string") return null;
   return /^\/api\/agent\/artifacts\/[0-9a-f-]+\.(?:pdf|md)$/i.test(value.downloadUrl) ? value.downloadUrl : null;
-}
-
-function researchResultFromTask(task: AgentTask): ResearchResult | null {
-  const step = task.steps.find((item) => item.toolId === "web_research" && item.result !== undefined);
-  const value = step?.result;
-  if (!isRecord(value)) return null;
-  const result = value;
-  if (
-    typeof result.query !== "string" ||
-    typeof result.researchedAt !== "string" ||
-    typeof result.executiveSummary !== "string" ||
-    !Array.isArray(result.sources) ||
-    result.sources.length === 0 ||
-    !result.sources.every((source) => isRecord(source) &&
-      typeof source.id === "string" &&
-      typeof source.title === "string" &&
-      typeof source.url === "string" &&
-      /^https?:\/\//i.test(source.url) &&
-      typeof source.summary === "string" &&
-      Array.isArray(source.sourcedFacts) &&
-      source.sourcedFacts.every((fact) => typeof fact === "string")) ||
-    !Array.isArray(result.comparison) ||
-    !result.comparison.every((item) => isRecord(item) &&
-      typeof item.dimension === "string" &&
-      Array.isArray(item.observations) &&
-      item.observations.every((observation) => isRecord(observation) &&
-        typeof observation.sourceId === "string" &&
-        typeof observation.statement === "string")) ||
-    !Array.isArray(result.analysis) ||
-    !result.analysis.every((item) => typeof item === "string") ||
-    !Array.isArray(result.estimates) ||
-    !result.estimates.every((item) => isRecord(item) &&
-      typeof item.label === "string" &&
-      typeof item.value === "string" &&
-      Array.isArray(item.assumptions) &&
-      item.assumptions.every((assumption) => typeof assumption === "string") &&
-      Array.isArray(item.sourceIds) &&
-      item.sourceIds.every((sourceId) => typeof sourceId === "string")) ||
-    !Array.isArray(result.retrievalWarnings) ||
-    !result.retrievalWarnings.every((warning) => isRecord(warning) &&
-      typeof warning.title === "string" &&
-      typeof warning.url === "string" &&
-      /^https?:\/\//i.test(warning.url) &&
-      typeof warning.status === "string")
-  ) return null;
-  return result as ResearchResult;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function taskResearchPdfPath(task: AgentTask) {
-  const step = task.steps.find((item) => item.toolId === "create_research_pdf" && item.status === "completed");
-  return artifactDownloadPath(step?.result);
 }
 
 function recognitionErrorMessage(code: string) {
@@ -343,7 +316,9 @@ function App() {
   const [apiBase, setApiBase] = useState(initialApiBase);
   const [apiDraft, setApiDraft] = useState(initialApiBase);
   const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [personalAccess, setPersonalAccess] = useState<"loading" | "setup" | "locked" | "unlocked">("loading");
   const [statusMessage, setStatusMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -351,21 +326,31 @@ function App() {
   const [taskControlBusy, setTaskControlBusy] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isStartingVoice, setIsStartingVoice] = useState(false);
-  const [micState, setMicState] = useState<"unknown" | "available" | "unavailable" | "denied">("unknown");
+  const [micState, setMicState] = useState<MicrophoneStatus>(() =>
+    navigator.mediaDevices ? "permission-needed" : "unavailable"
+  );
+  const [voiceActivationRequested, setVoiceActivationRequested] = useState(false);
   const [voiceSettings, setVoiceSettings] = useState(() => loadVoiceSettings(VOICE_SETTINGS_KEY));
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [microphoneDevices, setMicrophoneDevices] = useState<MediaDeviceInfo[]>([]);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [apiSaved, setApiSaved] = useState(false);
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [preferences, setPreferences] = useState<PersonalPreferences | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const recognizerRef = useRef<SpeechRecognizer | null>(null);
+  const wakeRecognizerRef = useRef<SpeechRecognizer | null>(null);
+  const localWakeDetectorRef = useRef<{ stop: () => void } | null>(null);
+  const wakeListeningRef = useRef(false);
+  const wakeRestartTimerRef = useRef<number | null>(null);
+  const listeningTimeoutRef = useRef<number | null>(null);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const recognitionReceivedTextRef = useRef(false);
   const recognitionHadErrorRef = useRef(false);
   const recognitionStartingRef = useRef(false);
   const messageSubmissionInFlightRef = useRef(false);
   const pendingRequestRef = useRef<{ key: string; id: string } | null>(null);
+  const streamControllerRef = useRef<AbortController | null>(null);
   const completedTaskIdsRef = useRef(new Set(messages.flatMap((message) => message.taskId ? [message.taskId] : [])));
   const voiceReplyTaskIdsRef = useRef(new Set<string>());
   const failedTaskIdsRef = useRef(new Set<string>());
@@ -374,14 +359,14 @@ function App() {
   const [sessionId, setSessionId] = useState(getSessionId);
   const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(() => {
     const stored = localStorage.getItem(PROVIDER_KEY);
-    return stored === "gemini" || stored === "auto" ? stored : "ollama";
+    return stored === "openrouter" || stored === "auto" ? stored : "ollama";
   });
   const [interactionId, setInteractionId] = useState<string | null>(() => {
     const storedSessionId = localStorage.getItem(SESSION_KEY);
     if (!storedSessionId) return null;
-    const storedProvider = localStorage.getItem(PROVIDER_KEY) === "gemini" ? "gemini" : "ollama";
+    const storedProvider = localStorage.getItem(PROVIDER_KEY) === "openrouter" ? "openrouter" : "ollama";
     return localStorage.getItem(`${INTERACTION_PREFIX}.${storedSessionId}.${storedProvider}`) ??
-      (storedProvider === "gemini" ? localStorage.getItem(`${INTERACTION_PREFIX}.${storedSessionId}`) : null);
+      (storedProvider === "openrouter" ? localStorage.getItem(`${INTERACTION_PREFIX}.${storedSessionId}`) : null);
   });
 
   const apiUrl = useCallback((path: string) => `${apiBase.replace(/\/+$/, "")}${path}`, [apiBase]);
@@ -389,7 +374,7 @@ function App() {
     if (provider === selectedProvider) return;
     localStorage.setItem(PROVIDER_KEY, provider);
     localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.ollama`);
-    localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.gemini`);
+    localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.openrouter`);
     localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}`);
     setSelectedProvider(provider);
     setInteractionId(null);
@@ -400,7 +385,16 @@ function App() {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const response = await fetch(`${apiUrl("/api/status")}?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal });
+      const response = await fetch(`${apiUrl("/api/status")}?sessionId=${encodeURIComponent(sessionId)}`, {
+        signal: controller.signal,
+        credentials: "include"
+      });
+      if (response.status === 423) {
+        setBackendOnline(true);
+        setStatus(null);
+        setStatusMessage("Unlock JARVIS to load agent status.");
+        return;
+      }
       if (!response.ok) throw new Error(`Backend returned ${response.status}`);
       const payload = (await response.json()) as StatusPayload;
       setStatus(payload);
@@ -424,11 +418,89 @@ function App() {
   }, [apiUrl, sessionId]);
 
   const agentIsRunning = ["planning", "running"].includes(serviceLabel(status?.agent).toLowerCase());
+  const refreshPersonalAccess = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl("/api/personal-access/status"), { credentials: "include" });
+      if (!response.ok) throw new Error("Personal access status unavailable.");
+      const payload = (await response.json()) as { configured: boolean; unlocked: boolean };
+      setPersonalAccess(payload.configured ? (payload.unlocked ? "unlocked" : "locked") : "setup");
+    } catch {
+      setPersonalAccess("locked");
+    }
+  }, [apiUrl]);
+
+  useEffect(() => {
+    void refreshPersonalAccess();
+  }, [refreshPersonalAccess]);
+
+  const lastPersonalTouchRef = useRef(0);
+  const inactivityTimerRef = useRef<number | null>(null);
+  const lockPersonalAccess = useCallback(async () => {
+    try {
+      await fetch(apiUrl("/api/personal-access/lock"), { method: "POST", credentials: "include" });
+    } finally {
+      setPersonalAccess("locked");
+    }
+  }, [apiUrl]);
+
+  useEffect(() => {
+    if (personalAccess !== "unlocked") return;
+    const resetInactivity = () => {
+      if (inactivityTimerRef.current !== null) window.clearTimeout(inactivityTimerRef.current);
+      inactivityTimerRef.current = window.setTimeout(() => void lockPersonalAccess(), 5 * 60 * 1000);
+      const now = Date.now();
+      if (now - lastPersonalTouchRef.current > 30_000) {
+        lastPersonalTouchRef.current = now;
+        void fetch(apiUrl("/api/personal-access/touch"), { method: "POST", credentials: "include" });
+      }
+    };
+    resetInactivity();
+    const events = ["pointerdown", "keydown", "mousemove", "touchstart"] as const;
+    events.forEach((event) => window.addEventListener(event, resetInactivity, { passive: true }));
+    return () => {
+      if (inactivityTimerRef.current !== null) window.clearTimeout(inactivityTimerRef.current);
+      events.forEach((event) => window.removeEventListener(event, resetInactivity));
+    };
+  }, [personalAccess, apiUrl, lockPersonalAccess]);
+
   useEffect(() => {
     void refreshStatus();
     const timer = window.setInterval(() => void refreshStatus(), agentIsRunning ? 1000 : 15000);
     return () => window.clearInterval(timer);
   }, [refreshStatus, agentIsRunning]);
+
+  useEffect(() => {
+    if (personalAccess === "unlocked") {
+      void refreshStatus();
+    }
+  }, [personalAccess, refreshStatus]);
+
+  useEffect(() => {
+    let active = true;
+    const refreshMetrics = async () => {
+      try {
+        const response = await fetch(apiUrl("/api/system/metrics"));
+        if (!response.ok) throw new Error(`System metrics returned ${response.status}`);
+        const payload = (await response.json()) as SystemMetrics;
+        if (active) setSystemMetrics(payload);
+      } catch {
+        try {
+          const fallback = await fetch("http://127.0.0.1:3000/api/system/metrics");
+          if (!fallback.ok) throw new Error(`Fallback system metrics returned ${fallback.status}`);
+          const payload = (await fallback.json()) as SystemMetrics;
+          if (active) setSystemMetrics(payload);
+        } catch {
+          if (active) setSystemMetrics(null);
+        }
+      }
+    };
+    void refreshMetrics();
+    const timer = window.setInterval(() => void refreshMetrics(), 3000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [apiUrl]);
 
   useEffect(() => {
     fetch(apiUrl("/api/auth/me"))
@@ -453,6 +525,92 @@ function App() {
   }, [voiceSettings]);
 
   useEffect(() => {
+    let active = true;
+    let permissionStatus: PermissionStatus | undefined;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicState("unavailable");
+      return;
+    }
+    navigator.permissions?.query({ name: "microphone" as PermissionName })
+      .then((permission) => {
+        if (!active) return;
+        permissionStatus = permission;
+        setMicState(microphoneStatusFromPermission(permission.state));
+        permission.onchange = () => {
+          setMicState(microphoneStatusFromPermission(permission.state));
+          if (permission.state === "denied") {
+            setVoiceActivationRequested(false);
+            stopWakeListening();
+            stopLocalWakeListening();
+          }
+        };
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      if (permissionStatus) permissionStatus.onchange = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const refreshDevices = () => {
+      navigator.mediaDevices?.enumerateDevices()
+        .then((devices) => {
+          const inputs = devices.filter((device) => device.kind === "audioinput");
+          setMicrophoneDevices(inputs);
+          if (inputs.length === 0) setMicState((current) => current === "granted" ? "unavailable" : current);
+        })
+        .catch(() => setMicrophoneDevices([]));
+    };
+    refreshDevices();
+    navigator.mediaDevices?.addEventListener("devicechange", refreshDevices);
+    return () => navigator.mediaDevices?.removeEventListener("devicechange", refreshDevices);
+  }, []);
+
+  useEffect(() => {
+    const configuredEngine = status?.voice?.wakeEngine ?? (import.meta.env.VITE_VOICE_WAKE_ENGINE || "browser");
+    stopWakeListening();
+    stopLocalWakeListening();
+    if (voiceActivationRequested && voiceSettings.enabled && voiceSettings.wakeWordEnabled && !document.hidden) {
+      if (configuredEngine === "local") {
+        const websocketUrl = import.meta.env.VITE_VOICE_LOCAL_WAKE_URL as string | undefined;
+        if (websocketUrl) {
+          void import("./voice/localWake")
+            .then(({ startLocalWakeDetector }) => startLocalWakeDetector(websocketUrl, voiceSettings.microphoneDeviceId, () => {
+              stopLocalWakeListening();
+              playActivationSound();
+              void startListening();
+            }, (error) => {
+              if (error.message.startsWith("Microphone disconnected")) setMicState("unavailable");
+              setVoiceActivationRequested(false);
+              setErrorMessage(error.message);
+            }))
+            .then((detector) => { localWakeDetectorRef.current = detector; })
+            .catch((error) => {
+              setMicState(microphoneStatusFromError(error));
+              setVoiceActivationRequested(false);
+              setErrorMessage(error instanceof Error ? error.message : "Local wake-word detector could not start.");
+            });
+        } else {
+          setErrorMessage("Local wake-word URL is not configured.");
+        }
+      } else if (configuredEngine === "browser") {
+        startWakeListening();
+      }
+    }
+    const handleVisibility = () => {
+      if (document.hidden) stopWakeListening();
+      else if (voiceActivationRequested && voiceSettings.enabled && voiceSettings.wakeWordEnabled && configuredEngine === "browser") startWakeListening();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      stopWakeListening();
+      stopLocalWakeListening();
+    };
+  }, [voiceActivationRequested, voiceSettings.enabled, voiceSettings.wakeWordEnabled, voiceSettings.language, voiceSettings.wakeWord.phrase, voiceSettings.microphoneDeviceId, status?.voice?.wakeEngine]);
+
+  useEffect(() => {
     const synthesis = Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined;
     if (!synthesis) return;
     const loadVoices = () => setSpeechVoices(synthesis.getVoices());
@@ -463,12 +621,44 @@ function App() {
 
   useEffect(() => () => {
     recognizerRef.current?.stop();
+    if (listeningTimeoutRef.current !== null) window.clearTimeout(listeningTimeoutRef.current);
+    if (wakeRestartTimerRef.current !== null) window.clearTimeout(wakeRestartTimerRef.current);
     utteranceRef.current = null;
     (Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined)?.cancel();
   }, []);
 
   const addMessage = (role: Message["role"], content: string, taskId?: string) => {
     setMessages((current) => [...current, { id: crypto.randomUUID(), role, content, at: new Date().toISOString(), ...(taskId ? { taskId } : {}) }]);
+  };
+
+  const requestMicrophonePermission = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicState("unavailable");
+      setErrorMessage("Microphone access is unavailable in this browser or page context.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: voiceSettings.microphoneDeviceId
+          ? { deviceId: { exact: voiceSettings.microphoneDeviceId } }
+          : true
+      });
+      stream.getTracks().forEach((track) => track.stop());
+      setMicState("granted");
+      setVoiceActivationRequested(true);
+      setErrorMessage("");
+      void navigator.mediaDevices.enumerateDevices()
+        .then((devices) => setMicrophoneDevices(devices.filter((device) => device.kind === "audioinput")))
+        .catch(() => undefined);
+    } catch (error) {
+      const nextState = microphoneStatusFromError(error);
+      setMicState(nextState);
+      setErrorMessage(nextState === "denied"
+        ? "Microphone permission was denied. Allow microphone access in browser site settings, then retry."
+        : nextState === "unavailable"
+          ? "No microphone is available. Connect a microphone, then retry."
+          : error instanceof Error ? error.message : "Microphone permission could not be checked.");
+    }
   };
 
   const sendMessage = async (content: string, speakReply = false) => {
@@ -486,6 +676,37 @@ function App() {
     setBusy(true);
     setOrbState("thinking");
     try {
+      const agentRequestPattern = /\b(search|research|create|calculate|reminder|task|report|pdf|document|file|weather|screen|desktop|memory|web)\b/i;
+      if (!agentRequestPattern.test(text)) {
+        const controller = new AbortController();
+        streamControllerRef.current = controller;
+        const response = await fetch(apiUrl("/api/chat/stream"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId,
+            message: text,
+            provider: selectedProvider,
+            ...(selectedProvider === "openrouter" && interactionId ? { previousInteractionId: interactionId } : {}),
+            conversationHistory: messages.slice(-12).map(({ role, content }) => ({ role, content: content.slice(-1000) }))
+          }),
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error(`Assistant request failed (${response.status})`);
+        if (!response.body) throw new Error("The assistant stream was unavailable.");
+        const assistantId = crypto.randomUUID();
+        setMessages((current) => [...current, { id: assistantId, role: "assistant", content: "", at: new Date().toISOString() }]);
+        let finalReply = "";
+        await readChatEventStream(response.body, (chunk) => {
+          finalReply += chunk;
+          setMessages((current) => current.map((message) => message.id === assistantId ? { ...message, content: finalReply } : message));
+        }, controller.signal);
+        if (pendingRequestRef.current?.key === requestKey) pendingRequestRef.current = null;
+        streamControllerRef.current = null;
+        setOrbState("idle");
+        if (speakReply && finalReply) speakMessage(finalReply);
+        return;
+      }
       const response = await fetch(apiUrl("/api/agent/tasks"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -494,7 +715,7 @@ function App() {
           message: text,
           provider: selectedProvider,
           requestId,
-          ...(selectedProvider === "gemini" && interactionId ? { previousInteractionId: interactionId } : {}),
+          ...(selectedProvider === "openrouter" && interactionId ? { previousInteractionId: interactionId } : {}),
           conversationHistory: messages.slice(-12).map(({ role, content }) => ({ role, content: content.slice(-1000) }))
         })
       });
@@ -517,7 +738,6 @@ function App() {
       setSelectedTask(task);
       setStatus((current) => ({
         ...(current ?? {}),
-        agent: task.status,
         currentTask: task.title,
         progress: task.progress,
         tasks: upsertTask(current?.tasks ?? [], task)
@@ -535,10 +755,68 @@ function App() {
   };
 
   const startListening = async () => {
-    if (busy || isListening || recognitionStartingRef.current) return;
+    if (!voiceSettings.enabled || busy || isListening || recognitionStartingRef.current) return;
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      setMicState("unavailable");
+      const whisperUrl = (import.meta.env.VITE_VOICE_WHISPER_URL as string | undefined)?.replace(/\/+$/, "");
+      if (whisperUrl && typeof MediaRecorder !== "undefined") {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: voiceSettings.microphoneDeviceId ? { deviceId: { exact: voiceSettings.microphoneDeviceId } } : true
+          });
+          const chunks: Blob[] = [];
+          const recorder = new MediaRecorder(stream);
+          let captureFailed = false;
+          for (const track of stream.getTracks()) {
+            track.addEventListener("ended", () => {
+              captureFailed = true;
+              setMicState("unavailable");
+              setErrorMessage("Microphone disconnected while voice input was active.");
+              setIsListening(false);
+              setOrbState("error");
+              if (recorder.state !== "inactive") recorder.stop();
+            }, { once: true });
+          }
+          recorder.ondataavailable = (event) => {
+            if (event.data.size > 0) chunks.push(event.data);
+          };
+          recorder.onstop = async () => {
+            stream.getTracks().forEach((track) => track.stop());
+            setIsListening(false);
+            if (captureFailed) return;
+            try {
+              const form = new FormData();
+              form.append("file", new Blob(chunks, { type: recorder.mimeType || "audio/webm" }), "voice.webm");
+              form.append("language", "en");
+              const response = await fetch(`${whisperUrl}/v1/transcribe`, { method: "POST", body: form });
+              const payload = await response.json() as { text?: string; error?: string };
+              if (!response.ok || payload.error) throw new Error(payload.error || `Local transcription failed (${response.status})`);
+              const transcript = payload.text?.trim();
+              if (!transcript) throw new Error("No speech was recognized by local transcription.");
+              setDraft(transcript);
+              setOrbState("thinking");
+              void sendMessage(transcript, voiceSettings.autoSpeakVoiceReplies);
+            } catch (error) {
+              setErrorMessage(error instanceof Error ? error.message : "Local transcription failed.");
+              setOrbState("error");
+            }
+          };
+          setIsListening(true);
+          setMicState("granted");
+          setOrbState("listening");
+          recorder.start();
+          window.setTimeout(() => {
+            if (recorder.state !== "inactive") recorder.stop();
+          }, voiceSettings.listeningTimeoutMs);
+          return;
+        } catch (error) {
+          setMicState(microphoneStatusFromError(error));
+          setErrorMessage(error instanceof Error ? error.message : "Local speech fallback could not start.");
+          setOrbState("error");
+          return;
+        }
+      }
+      await requestMicrophonePermission();
       setErrorMessage("Speech recognition is not supported in this browser. You can still type a message.");
       setOrbState("error");
       window.setTimeout(() => setOrbState((current) => current === "error" ? "idle" : current), 3500);
@@ -555,8 +833,18 @@ function App() {
         setMicState("unavailable");
         throw new Error("Microphone capture is unavailable in this browser. You can still type a message.");
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(voiceSettings.microphoneDeviceId ? { deviceId: { exact: voiceSettings.microphoneDeviceId } } : {}),
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
       stream.getTracks().forEach((track) => track.stop());
+      navigator.mediaDevices.enumerateDevices()
+        .then((devices) => setMicrophoneDevices(devices.filter((device) => device.kind === "audioinput")))
+        .catch(() => undefined);
       const recognizer = new SpeechRecognition();
       recognizer.lang = voiceSettings.language;
       recognizer.continuous = false;
@@ -575,9 +863,9 @@ function App() {
         if (recognitionHadErrorRef.current && event.error === "aborted") return;
         recognitionHadErrorRef.current = true;
         setErrorMessage(recognitionErrorMessage(event.error));
-        setMicState(event.error === "not-allowed" || event.error === "service-not-allowed"
-          ? "denied"
-          : event.error === "audio-capture" ? "unavailable" : "available");
+        if (["not-allowed", "service-not-allowed", "audio-capture"].includes(event.error)) {
+          setMicState(microphoneStatusFromError(event.error));
+        }
         setIsListening(false);
         setOrbState("error");
         window.setTimeout(() => setOrbState((current) => current === "error" ? "idle" : current), 3500);
@@ -585,8 +873,22 @@ function App() {
       recognizer.onstart = () => {
         setIsListening(true);
         setOrbState("listening");
+        if (listeningTimeoutRef.current !== null) window.clearTimeout(listeningTimeoutRef.current);
+        listeningTimeoutRef.current = window.setTimeout(() => {
+          if (!recognitionReceivedTextRef.current) {
+            recognitionHadErrorRef.current = true;
+            recognizer.stop();
+            setIsListening(false);
+            setErrorMessage("Listening timed out. Try again or type a message.");
+            setOrbState("idle");
+          }
+        }, voiceSettings.listeningTimeoutMs);
       };
       recognizer.onend = () => {
+        if (listeningTimeoutRef.current !== null) {
+          window.clearTimeout(listeningTimeoutRef.current);
+          listeningTimeoutRef.current = null;
+        }
         setIsListening(false);
         if (!recognitionReceivedTextRef.current && !recognitionHadErrorRef.current) {
           setErrorMessage("No speech detected. Try again or type a message.");
@@ -597,18 +899,20 @@ function App() {
       };
       recognizerRef.current = recognizer;
       recognizer.start();
-      setMicState("available");
+      setMicState("granted");
       setIsListening(true);
       setOrbState("listening");
     } catch (error) {
       const errorName = error instanceof DOMException ? error.name : "";
-      const denied = errorName === "NotAllowedError" || errorName === "SecurityError";
-      if (denied) setMicState("denied");
+      const nextMicState = microphoneStatusFromError(error);
+      if (["NotAllowedError", "SecurityError", "NotFoundError", "DevicesNotFoundError"].includes(errorName)) {
+        setMicState(nextMicState);
+      }
       const message = errorName === "NotFoundError"
         ? "No microphone was found. Connect a microphone or type a message."
         : error instanceof Error && error.message.startsWith("Microphone capture")
           ? error.message
-          : denied
+          : nextMicState === "denied"
             ? "Microphone permission was denied. Allow microphone access in your browser, or type a message."
             : "Could not start voice input. Check microphone permissions or type a message.";
       setErrorMessage(message);
@@ -621,13 +925,92 @@ function App() {
   };
 
   const stopListening = () => {
+    if (listeningTimeoutRef.current !== null) {
+      window.clearTimeout(listeningTimeoutRef.current);
+      listeningTimeoutRef.current = null;
+    }
     recognitionHadErrorRef.current = true;
     recognizerRef.current?.stop();
     setIsListening(false);
     setOrbState("idle");
   };
 
+  const stopWakeListening = () => {
+    wakeListeningRef.current = false;
+    if (wakeRestartTimerRef.current !== null) {
+      window.clearTimeout(wakeRestartTimerRef.current);
+      wakeRestartTimerRef.current = null;
+    }
+    wakeRecognizerRef.current?.abort?.();
+    wakeRecognizerRef.current?.stop();
+  };
+
+  const stopLocalWakeListening = () => {
+    localWakeDetectorRef.current?.stop();
+    localWakeDetectorRef.current = null;
+  };
+
+  const playActivationSound = () => {
+    try {
+      const AudioContextClass = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextClass) return;
+      const context = new AudioContextClass();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.frequency.setValueAtTime(660, context.currentTime);
+      gain.gain.setValueAtTime(0.0001, context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.08, context.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.16);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start();
+      oscillator.stop(context.currentTime + 0.17);
+      oscillator.onended = () => void context.close();
+    } catch {
+      // Activation audio is optional.
+    }
+  };
+
+  const startWakeListening = () => {
+    if (!voiceSettings.enabled || !voiceSettings.wakeWordEnabled || wakeListeningRef.current) return;
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+    wakeListeningRef.current = true;
+    const recognizer = new SpeechRecognition();
+    recognizer.lang = voiceSettings.language;
+    recognizer.continuous = true;
+    recognizer.interimResults = true;
+    recognizer.onresult = (event) => {
+      const texts: string[] = [];
+      for (let index = 0; index < event.results.length; index += 1) {
+        const result = event.results[index]?.[0];
+        if (result?.transcript) texts.push(result.transcript);
+      }
+      const transcript = texts.join(" ").toLowerCase().replace(/[^\w\s]/g, " ");
+      const phrase = voiceSettings.wakeWord.phrase.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+      if (!phrase || !transcript.includes(phrase)) return;
+      stopWakeListening();
+      playActivationSound();
+      void startListening();
+    };
+    recognizer.onerror = () => {
+      wakeListeningRef.current = false;
+    };
+    recognizer.onend = () => {
+      wakeListeningRef.current = false;
+      if (!voiceSettings.enabled || !voiceSettings.wakeWordEnabled || document.hidden) return;
+      wakeRestartTimerRef.current = window.setTimeout(() => startWakeListening(), 500);
+    };
+    wakeRecognizerRef.current = recognizer;
+    try {
+      recognizer.start();
+    } catch {
+      wakeListeningRef.current = false;
+    }
+  };
+
   const speakMessage = (content: string) => {
+    if (!voiceSettings.enabled) return;
     setErrorMessage("");
     const synthesis = Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined;
     if (!synthesis || typeof SpeechSynthesisUtterance === "undefined") {
@@ -639,6 +1022,8 @@ function App() {
     synthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(content);
     utterance.lang = voiceSettings.language;
+    utterance.rate = voiceSettings.speechRate;
+    utterance.volume = voiceSettings.muted ? 0 : voiceSettings.volume;
     const selectedVoice = speechVoices.find((voice) => voice.voiceURI === voiceSettings.voiceURI);
     if (selectedVoice) utterance.voice = selectedVoice;
     utteranceRef.current = utterance;
@@ -651,6 +1036,9 @@ function App() {
       utteranceRef.current = null;
       setIsSpeaking(false);
       setOrbState((current) => current === "speaking" ? "idle" : current);
+      if (voiceSettings.continuousConversation && !document.hidden) {
+        window.setTimeout(() => void startListening(), 250);
+      }
     };
     utterance.onerror = (event) => {
       if (utteranceRef.current !== utterance) return;
@@ -688,7 +1076,7 @@ function App() {
         completedTaskIdsRef.current.add(task.id);
         addMessage("assistant", task.finalResponse, task.id);
         if (task.interactionId) {
-          const taskProvider = task.provider ?? "gemini";
+          const taskProvider = task.provider ?? "openrouter";
           localStorage.setItem(`${INTERACTION_PREFIX}.${sessionId}.${taskProvider}`, task.interactionId);
           if (selectedProvider === taskProvider) setInteractionId(task.interactionId);
         }
@@ -724,7 +1112,7 @@ function App() {
     localStorage.removeItem(HISTORY_KEY);
     localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}`);
     localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.ollama`);
-    localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.gemini`);
+    localStorage.removeItem(`${INTERACTION_PREFIX}.${sessionId}.openrouter`);
     const nextSessionId = crypto.randomUUID();
     localStorage.setItem(SESSION_KEY, nextSessionId);
     setSessionId(nextSessionId);
@@ -781,7 +1169,6 @@ function App() {
       setSelectedTask(updatedTask);
       setStatus((current) => ({
         ...(current ?? {}),
-        agent: updatedTask.status,
         currentTask: updatedTask.title,
         progress: updatedTask.progress,
         tasks: upsertTask(current?.tasks ?? [], updatedTask)
@@ -794,9 +1181,15 @@ function App() {
     }
   };
 
-  const microphoneLabel = micState === "unknown"
-    ? ((window.SpeechRecognition || window.webkitSpeechRecognition) ? "Permission needed" : "Unavailable")
-    : micState === "available" ? "Available" : micState === "denied" ? "Permission denied" : "Unavailable";
+  const microphoneLabel = ({
+    "permission-needed": "Permission needed",
+    granted: "Granted",
+    denied: "Denied",
+    unavailable: "Unavailable"
+  } as const)[micState];
+  const memoryLabel = typeof status?.memory === "object" && status.memory?.scope
+    ? `${status.memory.scope} · ${serviceLabel(status.memory)}`
+    : serviceLabel(status?.memory);
 
   const latestAssistant = [...messages].reverse().find((message) => message.role === "assistant");
   const activity = status?.activity ?? [];
@@ -817,11 +1210,9 @@ function App() {
   const currentOrbState = localOrbState ?? reportedState ?? "idle";
   const currentNavTitle = navigation.find((item) => item.label === activeNav)?.title ?? activeNav;
   const masthead = pageMastheads[activeNav] ?? pageMastheads.Home;
-  const geminiStatus = serviceLabel(status?.gemini);
+  const openrouterStatus = serviceLabel(status?.openrouter);
   const reportedAgents = status?.agents ?? [];
-  const activeAgentCount = reportedAgents.filter((agent) =>
-    ["running", "pending", "waiting_for_approval"].includes(agent.status)
-  ).length;
+  const healthyAgentCount = reportedAgents.filter((agent) => agent.connectionStatus === "CONNECTED").length;
   const chatPanel = <ChatPanel
     messages={messages}
     draft={draft}
@@ -842,7 +1233,17 @@ function App() {
     changeProvider={changeProvider}
     providerStatus={selectedProviderStatus(status, selectedProvider)}
     providerLocked={busy || agentTasks.some((task) => isActiveTask(task.status))}
+    voiceEnabled={voiceSettings.enabled}
   />;
+
+  if (personalAccess !== "unlocked") {
+    return <PersonalAccessLock
+      mode={personalAccess}
+      apiUrl={apiUrl}
+      onUnlocked={() => setPersonalAccess("unlocked")}
+      onSetup={() => setPersonalAccess("unlocked")}
+    />;
+  }
 
   return (
     <div className={`app-shell${sidebarCollapsed ? " nav-collapsed" : ""}`}>
@@ -892,17 +1293,19 @@ function App() {
               <i /> {backendOnline === true ? "BACKEND CONNECTED" : backendOnline === false ? "BACKEND OFFLINE" : "CHECKING BACKEND"}
             </div>
             {isSpeaking && <button className="stop-speech-control" onClick={stopSpeaking} aria-label="Stop speaking" title="Stop spoken response">■ <span>STOP SPEECH</span></button>}
+            <button className="icon-button" title="Lock JARVIS" aria-label="Lock JARVIS" onClick={() => void lockPersonalAccess()}>▣</button>
             <button className="icon-button" title="Refresh system status" aria-label="Refresh system status" onClick={() => void refreshStatus()}>↻</button>
             <div className="top-avatar">S</div>
           </div>
         </header>
+        <SystemTaskbar metrics={systemMetrics} />
 
         <div className={`page-content page-${activeNav.toLowerCase().replace(/\s+/g, "-")}`}>
           <section className="welcome-row">
             <div>
               <p className="eyebrow"><span className="eyebrow-line" /> {masthead.scope} <span className="eyebrow-id">JX / {masthead.index}</span></p>
               <h1>{activeNav === "Home" ? <>At your command, <em>Operator.</em></> : currentNavTitle}</h1>
-              <p className="subheading">{getSubtitle(activeNav, backendOnline, geminiStatus)}</p>
+              <p className="subheading">{getSubtitle(activeNav, backendOnline, openrouterStatus)}</p>
             </div>
           </section>
 
@@ -917,7 +1320,7 @@ function App() {
             </article>
             <article className="telemetry-cell">
               <span className="telemetry-label"><i>02</i> AGENT NETWORK</span>
-              <strong>{status ? `${activeAgentCount} / ${reportedAgents.length}` : "—"}</strong>
+              <strong>{status ? `${healthyAgentCount} / ${reportedAgents.length}` : "—"}</strong>
               <small>{status ? `${reportedAgents.length} specialists reported` : "Awaiting backend telemetry"}</small>
             </article>
             <article className="telemetry-cell">
@@ -932,7 +1335,9 @@ function App() {
             </article>
           </section>}
 
-          {activeNav === "Settings" ? (
+          {activeNav === "System Dashboard" ? (
+            <SystemDashboardPanel metrics={systemMetrics} />
+          ) : activeNav === "Settings" ? (
             <SettingsPanel
               apiDraft={apiDraft}
               setApiDraft={setApiDraft}
@@ -942,6 +1347,7 @@ function App() {
               voiceSettings={voiceSettings}
               updateVoiceSettings={updateVoiceSettings}
               voices={speechVoices}
+              microphoneDevices={microphoneDevices}
               speakMessage={speakMessage}
               isSpeaking={isSpeaking}
               stopSpeaking={stopSpeaking}
@@ -951,6 +1357,7 @@ function App() {
               setAccount={setAccount}
               preferences={preferences}
               setPreferences={setPreferences}
+              lockPersonalAccess={lockPersonalAccess}
             />
           ) : activeNav === "Memory" ? (
             <MemoryPanel
@@ -981,10 +1388,12 @@ function App() {
                     provider={selectedProvider}
                     providerStatus={selectedProviderStatus(status, selectedProvider)}
                     providerModel={selectedProviderModel(status, selectedProvider)}
-                    geminiUsage={typeof status?.gemini === "object" ? status.gemini.usage : undefined}
-                    memory={serviceLabel(status?.memory)}
+                    openrouterUsage={typeof status?.openrouter === "object" ? status.openrouter.usage : undefined}
+                    memory={memoryLabel}
                     agent={serviceLabel(status?.agent)}
                     microphone={microphoneLabel}
+                    microphoneListening={isListening}
+                    activateMicrophone={() => void requestMicrophonePermission()}
                     statusMessage={statusMessage}
                     refreshStatus={() => void refreshStatus()}
                   />
@@ -1000,14 +1409,6 @@ function App() {
               backendOnline={backendOnline}
               statusReady={statusReady}
               onPrompt={(prompt) => { setActiveNav("AI Assistant"); setDraft(prompt); }}
-            />
-          ) : activeNav === "Research" ? (
-            <ResearchPanel
-              onPrompt={(prompt) => { setActiveNav("AI Assistant"); setDraft(prompt); }}
-              tasks={agentTasks}
-              artifactUrl={apiUrl}
-              backendOnline={backendOnline}
-              geminiStatus={geminiStatus}
             />
           ) : activeNav === "Vision" ? (
             <VisionPanel
@@ -1061,10 +1462,12 @@ function App() {
                   provider={selectedProvider}
                   providerStatus={selectedProviderStatus(status, selectedProvider)}
                   providerModel={selectedProviderModel(status, selectedProvider)}
-                  geminiUsage={typeof status?.gemini === "object" ? status.gemini.usage : undefined}
-                  memory={serviceLabel(status?.memory)}
+                  openrouterUsage={typeof status?.openrouter === "object" ? status.openrouter.usage : undefined}
+                  memory={memoryLabel}
                   agent={serviceLabel(status?.agent)}
                   microphone={microphoneLabel}
+                  microphoneListening={isListening}
+                  activateMicrophone={() => void requestMicrophonePermission()}
                   statusMessage={statusMessage}
                   refreshStatus={() => void refreshStatus()}
                 />
@@ -1080,17 +1483,16 @@ function App() {
   );
 }
 
-function getSubtitle(page: string, connected: boolean | null, geminiStatus: string) {
+function getSubtitle(page: string, connected: boolean | null, openrouterStatus: string) {
   if (page === "Home") {
     if (connected === false) return "The interface is ready. Connect the backend to begin.";
     if (connected === null) return "Checking the backend and AI service before your session begins.";
-    if (/not configured|disconnected|offline|unavailable|error/i.test(geminiStatus)) return `Backend connected; Gemini is ${geminiStatus.toLowerCase()}. Configure the server to enable AI replies.`;
+    if (/not configured|disconnected|offline|unavailable|error/i.test(openrouterStatus)) return `Backend connected; OpenRouter is ${openrouterStatus.toLowerCase()}. Configure the server to enable AI replies.`;
     return "Backend and AI readiness are reported by your connected JARVIS service.";
   }
-  if (page === "AI Assistant") return "Send a request to the current session; AI replies require a configured Gemini service.";
+  if (page === "AI Assistant") return "Send a request to the current session; AI replies require a configured OpenRouter service.";
   if (page === "Missions") return "Inspect mission plans, approvals and tool execution reported by the agent.";
   if (page === "Task Manager") return "Review personal tasks and reminders saved for this session.";
-  if (page === "Research") return "Start a research request through the connected assistant.";
   if (page === "Vision") return "Upload an image and ask JARVIS to analyze what is actually visible.";
   if (page === "Memory") return "Review this browser's saved conversation and backend memory status.";
   return "Configure the connection between this interface and your JARVIS backend.";
@@ -1127,6 +1529,82 @@ function InlineText({ text }: { text: string }) {
   })}</>;
 }
 
+function PersonalAccessLock({ mode, apiUrl, onUnlocked, onSetup }: {
+  mode: "loading" | "setup" | "locked";
+  apiUrl: (path: string) => string;
+  onUnlocked: () => void;
+  onSetup: () => void;
+}) {
+  const [pin, setPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const unlock = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch(apiUrl("/api/personal-access/unlock"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin })
+      });
+      const payload = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "Unlock failed.");
+      onUnlocked();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unlock failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setup = async (event: FormEvent) => {
+    event.preventDefault();
+    if (pin !== confirmPin) {
+      setMessage("PIN entries do not match.");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch(apiUrl("/api/personal-access/setup"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin, confirmPin })
+      });
+      const payload = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "PIN setup failed.");
+      onSetup();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "PIN setup failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <main className="personal-lock-screen">
+      <div className="personal-lock-ambient" />
+      <section className="personal-lock-card">
+        <div className="brand-mark personal-lock-mark"><span>J</span><i /></div>
+        <span className="heading-kicker">PERSONAL ACCESS CONTROL</span>
+        <h1>{mode === "setup" ? "Create your PIN" : mode === "loading" ? "Initializing" : "JARVIS is locked"}</h1>
+        <p>{mode === "setup" ? "Protect this JARVIS session with a private 4 to 8 digit PIN." : mode === "loading" ? "Checking personal access…" : "Enter your PIN to continue."}</p>
+        {mode !== "loading" && <form onSubmit={mode === "setup" ? setup : unlock}>
+          <label><span>{mode === "setup" ? "New PIN" : "PIN"}</span><input type="password" inputMode="numeric" pattern="[0-9]{4,8}" minLength={4} maxLength={8} value={pin} onChange={(event) => setPin(event.target.value.replace(/\D/g, ""))} autoComplete={mode === "setup" ? "new-password" : "current-password"} autoFocus disabled={busy} /></label>
+          {mode === "setup" && <label><span>Confirm PIN</span><input type="password" inputMode="numeric" pattern="[0-9]{4,8}" minLength={4} maxLength={8} value={confirmPin} onChange={(event) => setConfirmPin(event.target.value.replace(/\D/g, ""))} autoComplete="new-password" disabled={busy} /></label>}
+          {message && <div className="personal-lock-message">{message}</div>}
+          <button className="primary-button" type="submit" disabled={busy || pin.length < 4 || (mode === "setup" && confirmPin.length < 4)}>{busy ? "Processing…" : mode === "setup" ? "Create and unlock" : "Unlock JARVIS"}</button>
+        </form>}
+      </section>
+    </main>
+  );
+}
+
 function FormattedText({ text }: { text: string }) {
   return <div className="formatted-text">{text.split(/\n/).map((line, index) => {
     if (!line.trim()) return <div className="formatted-spacer" key={index} />;
@@ -1137,7 +1615,7 @@ function FormattedText({ text }: { text: string }) {
 }
 
 function ChatPanel({
-  messages, draft, setDraft, sendMessage, busy, isListening, isStartingVoice, startListening, stopListening, speakMessage, errorMessage, endRef, activeNav, setActiveNav, backendOnline, selectedProvider, changeProvider, providerStatus, providerLocked
+  messages, draft, setDraft, sendMessage, busy, isListening, isStartingVoice, startListening, stopListening, speakMessage, errorMessage, endRef, activeNav, setActiveNav, backendOnline, selectedProvider, changeProvider, providerStatus, providerLocked, voiceEnabled
 }: {
   messages: Message[];
   draft: string;
@@ -1158,6 +1636,7 @@ function ChatPanel({
   changeProvider: (provider: AIProviderId) => void;
   providerStatus: string;
   providerLocked: boolean;
+  voiceEnabled: boolean;
 }) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -1175,7 +1654,7 @@ function ChatPanel({
         <label className="provider-picker"><span>AI PROVIDER</span><select className="provider-select" value={selectedProvider} onChange={(event) => changeProvider(event.target.value as AIProviderId)} disabled={providerLocked} aria-label="AI provider" title={providerLocked ? "The selected provider is pinned until the active task finishes." : "Choose the AI provider for new requests."}>
           <option value="auto">Auto · cost-aware</option>
           <option value="ollama">Ollama · local</option>
-          <option value="gemini">Gemini · quota-limited</option>
+          <option value="openrouter">OpenRouter · quota-limited</option>
         </select></label>
         <span className="encrypted-label"><i /> SESSION ACTIVE</span>
       </div>
@@ -1184,7 +1663,7 @@ function ChatPanel({
           <div className="empty-conversation">
             <div className="empty-symbol">✳</div>
             <p>Start a conversation</p>
-            <span>{backendOnline === false ? "Backend offline. Check the connection in System Settings." : backendOnline === null ? "Checking backend availability…" : /not configured|disconnected|offline|unavailable|error/i.test(providerStatus) ? `${selectedProvider === "ollama" ? "Ollama" : "Gemini"} is ${providerStatus.toLowerCase()}. Check its backend configuration.` : "Send a message to begin this JARVIS session."}</span>
+            <span>{backendOnline === false ? "Backend offline. Check the connection in System Settings." : backendOnline === null ? "Checking backend availability…" : /not configured|disconnected|offline|unavailable|error/i.test(providerStatus) ? `${selectedProvider === "ollama" ? "Ollama" : "OpenRouter"} is ${providerStatus.toLowerCase()}. Check its backend configuration.` : "Send a message to begin this JARVIS session."}</span>
           </div>
         ) : messages.slice(-7).map((message) => (
           <article className={`message ${message.role}`} key={message.id}>
@@ -1206,7 +1685,7 @@ function ChatPanel({
         </div>
       )}
       <form className="composer" onSubmit={submit}>
-        <button type="button" className={`mic-button ${isListening ? "mic-active" : ""}`} onClick={isListening ? stopListening : () => void startListening()} aria-label={isListening ? "Stop voice input" : isStartingVoice ? "Requesting microphone permission" : "Start voice input"} aria-pressed={isListening} title={isListening ? "Stop listening" : isStartingVoice ? "Waiting for microphone permission" : "Voice input"} disabled={isStartingVoice || busy}>{isListening ? "■" : "◖"}</button>
+        <button type="button" className={`mic-button ${isListening ? "mic-active" : ""}`} onClick={isListening ? stopListening : () => void startListening()} aria-label={isListening ? "Stop voice input" : isStartingVoice ? "Requesting microphone permission" : "Start voice input"} aria-pressed={isListening} title={!voiceEnabled ? "Voice assistant disabled" : isListening ? "Stop listening" : isStartingVoice ? "Waiting for microphone permission" : "Voice input"} disabled={!voiceEnabled || isStartingVoice || busy}>{isListening ? "■" : "◖"}</button>
         <input id="chat-input" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={isStartingVoice ? "Waiting for microphone permission…" : isListening ? "Listening for your command…" : "Transmit a command to JARVIS…"} aria-label="Message JARVIS" disabled={busy} />
         <span className="composer-shortcut">↵</span>
         <button className="send-button" type="submit" disabled={!draft.trim() || busy} aria-label="Send message" title="Send message">↑</button>
@@ -1241,17 +1720,24 @@ function AgentPanel({ status, task, backendOnline, activity, tools, approvals, o
         <div className="progress-label"><span>{progress === null ? "Progress not reported" : `${progress}% complete`}</span><span>{progress === null ? "—" : `${progress}%`}</span></div>
       </div>
       {errorMessage && <div className="inline-error"><span>!</span>{errorMessage}</div>}
-      {task?.error && <div className="inline-error"><span>!</span>The requested action could not be completed.</div>}
+      {task?.error && <div className="inline-error"><span>!</span>{task.error}</div>}
       {task?.steps.length ? <div className="execution-plan">
         <div className="subsection-title"><span>EXECUTION PLAN</span><span>{task.steps.filter((step) => step.status === "completed").length}/{task.steps.length} COMPLETE</span></div>
         {task.steps.map((step, index) => {
           const downloadPath = artifactDownloadPath(step.result);
+          const desktopResult = desktopResultDetails(step);
           return (
           <div className={`plan-step ${step.status}`} key={step.id}>
             <span className="plan-step-number">{String(index + 1).padStart(2, "0")}</span>
             <div className="plan-step-content">
               <div className="plan-step-title"><strong>{step.title}</strong><span className={`tool-state ${stateClass(step.status)}`}>{step.status.replace(/_/g, " ")}</span></div>
               <span className="plan-tool">AGENT / {(step.agentId || "unassigned").toUpperCase()} · TOOL / {step.toolId}</span>
+              {desktopResult && <div className="desktop-action-details">
+                <span>DETECTED ACTION / {desktopResult.intent}</span>
+                <span>{desktopResult.intent === "OPEN WEBSITE" ? "REQUESTED URL" : "REQUESTED APPLICATION"} / {(desktopResult.applicationId || desktopResult.url || "UNKNOWN").replace(/_/g, " ").toUpperCase()}</span>
+                <span>EXECUTION STATUS / {step.status === "failed" ? "FAILED" : desktopResult.succeeded ? "SUCCESS" : "FAILED"}</span>
+                {desktopResult.message && <span>{desktopResult.message}</span>}
+              </div>}
               {downloadPath && <a className="artifact-download" href={artifactUrl(downloadPath)} target="_blank" rel="noreferrer">Download generated artifact</a>}
               {step.error && <div className="plan-step-error">This step could not be completed.</div>}
             </div>
@@ -1303,25 +1789,85 @@ function AgentPanel({ status, task, backendOnline, activity, tools, approvals, o
   );
 }
 
-function SystemPanel({ backendOnline, provider, providerStatus, providerModel, geminiUsage, memory, agent, microphone, statusMessage, refreshStatus }: {
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
+}
+
+function formatUptime(seconds: number) {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return `${days ? `${days}d ` : ""}${hours}h ${minutes}m`;
+}
+
+function SystemTaskbar({ metrics }: { metrics: SystemMetrics | null }) {
+  return (
+    <section className="system-taskbar" aria-label="Live system dashboard">
+      <div className="system-taskbar-label"><i /> LIVE SYSTEM</div>
+      {metrics ? <>
+        <div><span>CPU</span><b>{metrics.cpu.usagePercent.toFixed(0)}%</b></div>
+        <div><span>RAM</span><b>{metrics.memory.usagePercent.toFixed(0)}%</b></div>
+        <div><span>DISK</span><b>{metrics.disk ? `${metrics.disk.usagePercent.toFixed(0)}%` : "—"}</b></div>
+        {metrics.battery && <div><span>BATTERY</span><b>{metrics.battery.percent}% · {metrics.battery.pluggedIn ? (metrics.battery.charging ? "CHARGING" : "PLUGGED IN") : "ON BATTERY"}</b></div>}
+        <div><span>NET</span><b>{metrics.network.length ? "ONLINE" : "NONE"}</b></div>
+        <time>{new Date(metrics.capturedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
+      </> : <div className="system-taskbar-loading">Awaiting local telemetry</div>}
+    </section>
+  );
+}
+
+function SystemDashboardPanel({ metrics }: { metrics: SystemMetrics | null }) {
+  if (!metrics) return <section className="wide-panel system-dashboard"><div className="section-heading"><div><span className="heading-kicker">SYSTEM / LIVE TELEMETRY</span><h2>System Dashboard</h2></div></div><div className="system-dashboard-empty">Local system telemetry is unavailable. Confirm that JARVIS is connected to the local backend.</div></section>;
+  const cards = [
+    { label: "CPU", value: `${metrics.cpu.usagePercent.toFixed(1)}%`, detail: `${metrics.cpu.cores} cores · ${metrics.cpu.model}`, percent: metrics.cpu.usagePercent },
+    { label: "Memory", value: `${metrics.memory.usagePercent.toFixed(1)}%`, detail: `${formatBytes(metrics.memory.usedBytes)} used · ${formatBytes(metrics.memory.totalBytes)} total`, percent: metrics.memory.usagePercent },
+    { label: "Disk", value: metrics.disk ? `${metrics.disk.usagePercent.toFixed(1)}%` : "Unavailable", detail: metrics.disk ? `${formatBytes(metrics.disk.freeBytes)} free · ${metrics.disk.drive}` : "No fixed disk reported", percent: metrics.disk?.usagePercent ?? 0 },
+    { label: "Battery", value: metrics.battery ? `${metrics.battery.percent}%` : "Unavailable", detail: metrics.battery ? `${metrics.battery.pluggedIn ? (metrics.battery.charging ? "Charging · plugged in" : "Plugged in · not charging") : "On battery"}` : "No battery telemetry reported", percent: metrics.battery?.percent ?? 0 }
+  ];
+  return (
+    <section className="wide-panel system-dashboard">
+      <div className="section-heading"><div><span className="heading-kicker">SYSTEM / LIVE TELEMETRY</span><h2>System Dashboard</h2></div><span className="settings-chip">REFRESH 3 SEC</span></div>
+      <div className="system-dashboard-grid">
+        {cards.map((card) => <article className="system-meter-card" key={card.label}>
+          <div><span>{card.label}</span><strong>{card.value}</strong></div>
+          <div className="system-meter-track"><i style={{ width: `${Math.max(0, Math.min(100, card.percent))}%` }} /></div>
+          <small>{card.detail}</small>
+        </article>)}
+      </div>
+      <div className="system-info-grid">
+        <article><span>HOST</span><strong>{metrics.hostname}</strong></article>
+        <article><span>PLATFORM</span><strong>{metrics.platform}</strong></article>
+        <article><span>UPTIME</span><strong>{formatUptime(metrics.uptimeSeconds)}</strong></article>
+        <article><span>NETWORK</span><strong>{metrics.network.map((item) => `${item.name}: ${item.address}`).join(" · ") || "No active external interface"}</strong></article>
+      </div>
+    </section>
+  );
+}
+
+function SystemPanel({ backendOnline, provider, providerStatus, providerModel, openrouterUsage, memory, agent, microphone, microphoneListening, activateMicrophone, statusMessage, refreshStatus }: {
   backendOnline: boolean | null;
   provider: AIProviderId;
   providerStatus: string;
   providerModel?: string;
-  geminiUsage?: NonNullable<Extract<StatusPayload["gemini"], object>["usage"]>;
+  openrouterUsage?: NonNullable<Extract<StatusPayload["openrouter"], object>["usage"]>;
   memory: string;
   agent: string;
   microphone: string;
+  microphoneListening: boolean;
+  activateMicrophone: () => void;
   statusMessage: string;
   refreshStatus: () => void;
 }) {
   const rows = [
-    { label: "Backend", value: backendOnline === true ? "Connected" : backendOnline === false ? "Offline" : "Checking", state: backendOnline === true ? "good" : backendOnline === false ? "bad" : "unknown", icon: "◈" },
-    { label: "AI Provider", value: `${provider === "ollama" ? "Ollama" : "Gemini"} · ${providerModel ?? providerStatus}`, state: providerStatus.toLowerCase() === "configured" ? "good" : stateClass(providerStatus), icon: "✳" },
-    ...(provider === "gemini" && geminiUsage ? [{
-      label: "Gemini quota",
-      value: `${geminiUsage.requestsPerDay}/${geminiUsage.limits.requestsPerDay} today · ${geminiUsage.requestsPerMinute}/${geminiUsage.limits.requestsPerMinute} rolling RPM`,
-      state: geminiUsage.remainingRequestsToday > 0 && geminiUsage.remainingRequestsThisMinute > 0 ? "good" : "warm",
+    { label: "Backend", value: backendOnline === true ? "Connected" : backendOnline === false ? "Disconnected" : "Unavailable", state: backendOnline === true ? "good" : backendOnline === false ? "bad" : "unknown", icon: "◈" },
+    { label: "AI Provider", value: `${provider === "ollama" ? "Ollama" : "OpenRouter"} · ${providerModel ? `${providerModel} · ` : ""}${providerStatus}`, state: stateClass(providerStatus), icon: "✳" },
+    ...(provider === "openrouter" && openrouterUsage ? [{
+      label: "OpenRouter quota",
+      value: `${openrouterUsage.requestsPerDay}/${openrouterUsage.limits.requestsPerDay} today · ${openrouterUsage.requestsPerMinute}/${openrouterUsage.limits.requestsPerMinute} rolling RPM`,
+      state: openrouterUsage.remainingRequestsToday > 0 && openrouterUsage.remainingRequestsThisMinute > 0 ? "good" : "warm",
       icon: "◷"
     }] : []),
     { label: "Microphone", value: microphone, state: stateClass(microphone), icon: "◖" },
@@ -1336,7 +1882,13 @@ function SystemPanel({ backendOnline, provider, providerStatus, providerModel, g
         <span className="system-name">{row.label}</span>
         <span className={`system-value ${row.state}`}><i />{row.value}</span>
       </div>)}</div>
-      {backendOnline === false && <div className="system-notice" title={statusMessage}>Backend health check failed. Review the API connection or server logs.</div>}
+      {backendOnline === false && <div className="system-notice" title={statusMessage}>{statusMessage || "Backend is disconnected. Check the API connection or server logs."}</div>}
+      <div className="microphone-activation">
+        <span aria-live="polite">{microphoneListening ? "Microphone is actively listening." : "Microphone access is only requested when you activate voice."}</span>
+        <button type="button" onClick={activateMicrophone}>
+          {microphone === "Denied" ? "Retry permission" : microphone === "Granted" ? "Check microphone" : "Enable microphone"}
+        </button>
+      </div>
       <div className="system-foot"><span>STATUS POLL</span><span>EVERY 15 SEC</span></div>
     </section>
   );
@@ -1344,8 +1896,8 @@ function SystemPanel({ backendOnline, provider, providerStatus, providerModel, g
 
 function SettingsPanel({
   apiDraft, setApiDraft, saveApiBase, apiSaved, apiBase,
-  voiceSettings, updateVoiceSettings, voices, speakMessage, isSpeaking, stopSpeaking, microphone,
-  apiUrl, account, setAccount, preferences, setPreferences
+  voiceSettings, updateVoiceSettings, voices, microphoneDevices, speakMessage, isSpeaking, stopSpeaking, microphone,
+  apiUrl, account, setAccount, preferences, setPreferences, lockPersonalAccess
 }: {
   apiDraft: string;
   setApiDraft: (value: string) => void;
@@ -1355,6 +1907,7 @@ function SettingsPanel({
   voiceSettings: VoiceSettings;
   updateVoiceSettings: (update: Partial<VoiceSettings>) => void;
   voices: SpeechSynthesisVoice[];
+  microphoneDevices: MediaDeviceInfo[];
   speakMessage: (value: string) => void;
   isSpeaking: boolean;
   stopSpeaking: () => void;
@@ -1364,7 +1917,55 @@ function SettingsPanel({
   setAccount: (account: UserAccount | null) => void;
   preferences: PersonalPreferences | null;
   setPreferences: (preferences: PersonalPreferences) => void;
+  lockPersonalAccess: () => Promise<void>;
 }) {
+  const [provider, setProvider] = useState<"ollama" | "openrouter">(() => localStorage.getItem("jarvis.ai.settings.provider") === "openrouter" ? "openrouter" : "ollama");
+  const [providerModel, setProviderModel] = useState(() => localStorage.getItem("jarvis.ai.settings.model") ?? "");
+  const [visionModel, setVisionModel] = useState(() => localStorage.getItem("jarvis.ai.settings.visionModel") ?? "llava:7b");
+  const [providerBaseUrl, setProviderBaseUrl] = useState(() => localStorage.getItem("jarvis.ai.settings.baseUrl") ?? "http://127.0.0.1:11434");
+  const [providerKey, setProviderKey] = useState("");
+  const [providerTest, setProviderTest] = useState("");
+  const [pinChange, setPinChange] = useState({ current: "", next: "", confirm: "" });
+  const [pinChangeStatus, setPinChangeStatus] = useState("");
+  const changePersonalPin = async (event: FormEvent) => {
+    event.preventDefault();
+    setPinChangeStatus("Updating…");
+    try {
+      const response = await fetch(apiUrl("/api/personal-access/change"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPin: pinChange.current, newPin: pinChange.next, confirmPin: pinChange.confirm })
+      });
+      const payload = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? "PIN change failed.");
+      setPinChange({ current: "", next: "", confirm: "" });
+      setPinChangeStatus("PIN changed successfully.");
+    } catch (error) {
+      setPinChangeStatus(error instanceof Error ? error.message : "PIN change failed.");
+    }
+  };
+  const configureProvider = (next: "ollama" | "openrouter") => {
+    setProvider(next);
+    setProviderBaseUrl(next === "ollama" ? "http://127.0.0.1:11434" : "https://openrouter.ai/api/v1");
+  };
+  const saveProvider = async (test = false) => {
+    setProviderTest(test ? "Testing…" : "Saving…");
+    const body = { provider, model: providerModel.trim(), baseUrl: providerBaseUrl.trim(), ...(provider === "ollama" && visionModel.trim() ? { visionModel: visionModel.trim() } : {}), ...(provider === "openrouter" && providerKey ? { apiKey: providerKey } : {}) };
+    const response = await fetch(apiUrl(test ? "/api/providers/test" : "/api/providers/settings"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const payload = await response.json() as { status?: string; message?: string; reply?: string; error?: { message?: string } };
+    setProviderTest(!response.ok ? payload.error?.message ?? payload.message ?? "Connection failed." : test ? `${payload.status ?? "Connected"}${payload.reply ? ` · ${payload.reply.slice(0, 80)}` : ""}` : "Saved");
+    if (response.ok && !test) {
+      localStorage.setItem("jarvis.ai.settings.provider", provider);
+      localStorage.setItem("jarvis.ai.settings.model", providerModel.trim());
+      localStorage.setItem("jarvis.ai.settings.baseUrl", providerBaseUrl.trim());
+      if (provider === "ollama") localStorage.setItem("jarvis.ai.settings.visionModel", visionModel.trim());
+    }
+  };
   return <section className="wide-panel settings-panel">
     <div className="section-heading"><div><span className="heading-kicker">CONFIGURATION / 04</span><h2>Connection settings</h2></div><span className="settings-chip">LOCAL TO THIS BROWSER</span></div>
     <form onSubmit={saveApiBase} className="settings-form">
@@ -1373,12 +1974,25 @@ function SettingsPanel({
       <div className="settings-input-row"><input id="api-base" value={apiDraft} onChange={(event) => setApiDraft(event.target.value)} placeholder="http://127.0.0.1:3000" /><button className="primary-button" type="submit">{apiSaved ? "Saved" : "Save connection"}</button></div>
       <div className="settings-current"><span>ACTIVE BASE</span><code>{apiBase || "Same origin /api"}</code></div>
     </form>
-    <div className="settings-note"><span>KEY SECURITY</span><p>Gemini credentials must remain on the backend. This interface does not request or store provider API keys.</p></div>
+    <div className="voice-settings">
+      <div className="voice-settings-heading"><div><span className="heading-kicker">AI PROVIDERS / 05</span><h3>Provider configuration</h3></div></div>
+      <div className="voice-settings-grid">
+        <label className="voice-setting"><span>Provider</span><select value={provider} onChange={(event) => configureProvider(event.target.value as "ollama" | "openrouter")}><option value="ollama">Ollama</option><option value="openrouter">OpenRouter</option></select></label>
+        <label className="voice-setting"><span>Model</span><input value={providerModel} onChange={(event) => setProviderModel(event.target.value)} placeholder={provider === "ollama" ? "llama3.2:3b" : "provider/model"} /></label>
+        <label className="voice-setting"><span>Base URL</span><input value={providerBaseUrl} onChange={(event) => setProviderBaseUrl(event.target.value)} /></label>
+        {provider === "ollama" && <label className="voice-setting"><span>Ollama vision model</span><input value={visionModel} onChange={(event) => setVisionModel(event.target.value)} placeholder="llava:7b" /></label>}
+        {provider === "openrouter" && <label className="voice-setting"><span>OpenRouter API key</span><input type="password" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} autoComplete="off" placeholder="Sent only to the backend" /></label>}
+      </div>
+      <div className="settings-input-row"><button className="secondary-button" type="button" onClick={() => void saveProvider(false)} disabled={!providerModel.trim()}>Save provider</button><button className="primary-button" type="button" onClick={() => void saveProvider(true)} disabled={!providerModel.trim()}>Test connection</button></div>
+      {providerTest && <div className="settings-current"><span>PROVIDER STATUS</span><code>{providerTest}</code></div>}
+      <div className="settings-note"><span>KEY SECURITY</span><p>OpenRouter credentials are sent only to the JARVIS backend and are never included in provider status responses or browser storage.</p></div>
+    </div>
     <div className="settings-note">
       <span>ACCOUNT / PERSONALIZATION</span>
       {account ? <p>Signed in as <strong>{account.name}</strong> ({account.email}).</p> : <p>Sign in to save preferences across devices.</p>}
       {account ? <button className="secondary-button" type="button" onClick={async () => {
         await fetch(apiUrl("/api/auth/logout"), { method: "POST" });
+        await lockPersonalAccess();
         setAccount(null);
       }}>Sign out</button> : <form onSubmit={async (event) => {
         event.preventDefault();
@@ -1400,6 +2014,16 @@ function SettingsPanel({
         <button className="primary-button" type="submit">Sign in</button>
       </form>}
     </div>
+    <form className="personal-pin-settings" onSubmit={changePersonalPin}>
+      <div className="voice-settings-heading"><div><span className="heading-kicker">PERSONAL ACCESS / 07</span><h3>Change JARVIS PIN</h3></div></div>
+      <div className="voice-settings-grid">
+        <label className="voice-setting"><span>Current PIN</span><input type="password" inputMode="numeric" pattern="[0-9]{4,8}" value={pinChange.current} onChange={(event) => setPinChange((current) => ({ ...current, current: event.target.value.replace(/\D/g, "") }))} /></label>
+        <label className="voice-setting"><span>New PIN</span><input type="password" inputMode="numeric" pattern="[0-9]{4,8}" value={pinChange.next} onChange={(event) => setPinChange((current) => ({ ...current, next: event.target.value.replace(/\D/g, "") }))} /></label>
+        <label className="voice-setting"><span>Confirm new PIN</span><input type="password" inputMode="numeric" pattern="[0-9]{4,8}" value={pinChange.confirm} onChange={(event) => setPinChange((current) => ({ ...current, confirm: event.target.value.replace(/\D/g, "") }))} /></label>
+      </div>
+      <div className="settings-input-row"><button className="primary-button" type="submit" disabled={pinChange.current.length < 4 || pinChange.next.length < 4 || pinChange.next !== pinChange.confirm}>Change PIN</button></div>
+      {pinChangeStatus && <div className="settings-current"><span>PIN STATUS</span><code>{pinChangeStatus}</code></div>}
+    </form>
     {account && <div className="voice-settings">
       <div className="voice-settings-heading"><div><span className="heading-kicker">APPEARANCE / 06</span><h3>Workspace personalization</h3></div></div>
       <div className="voice-settings-grid">
@@ -1448,12 +2072,55 @@ function SettingsPanel({
           <input type="checkbox" checked={voiceSettings.autoSpeakVoiceReplies} onChange={(event) => updateVoiceSettings({ autoSpeakVoiceReplies: event.target.checked })} />
           <span><strong>Speak voice-request replies</strong><small>Automatically read responses to microphone-submitted requests.</small></span>
         </label>
+        <label className="voice-checkbox">
+          <input type="checkbox" checked={voiceSettings.enabled} onChange={(event) => updateVoiceSettings({ enabled: event.target.checked })} />
+          <span><strong>Voice assistant</strong><small>Enable microphone activation and voice output.</small></span>
+        </label>
+        <label className="voice-checkbox">
+          <input type="checkbox" checked={voiceSettings.wakeWordEnabled} onChange={(event) => updateVoiceSettings({ wakeWordEnabled: event.target.checked })} />
+          <span><strong>Wake phrase listening</strong><small>Use browser speech recognition as a wake-word listener.</small></span>
+        </label>
+        <label className="voice-checkbox">
+          <input type="checkbox" checked={voiceSettings.continuousConversation} onChange={(event) => updateVoiceSettings({ continuousConversation: event.target.checked })} />
+          <span><strong>Continuous conversation</strong><small>Automatically resume listening after JARVIS finishes speaking.</small></span>
+        </label>
+        <label className="voice-checkbox">
+          <input type="checkbox" checked={voiceSettings.muted} onChange={(event) => updateVoiceSettings({ muted: event.target.checked })} />
+          <span><strong>Mute spoken output</strong><small>Suppress speech synthesis while keeping text replies.</small></span>
+        </label>
+        <label className="voice-setting" htmlFor="speech-rate">
+          <span>Speech speed: {voiceSettings.speechRate.toFixed(1)}x</span>
+          <input id="speech-rate" type="range" min="0.5" max="2" step="0.1" value={voiceSettings.speechRate} onChange={(event) => updateVoiceSettings({ speechRate: Number(event.target.value) })} />
+        </label>
+        <label className="voice-setting" htmlFor="speech-volume">
+          <span>Speech volume: {Math.round(voiceSettings.volume * 100)}%</span>
+          <input id="speech-volume" type="range" min="0" max="1" step="0.05" value={voiceSettings.volume} onChange={(event) => updateVoiceSettings({ volume: Number(event.target.value) })} />
+        </label>
+        <label className="voice-setting" htmlFor="microphone-device">
+          <span>Microphone</span>
+          <select id="microphone-device" value={voiceSettings.microphoneDeviceId} onChange={(event) => updateVoiceSettings({ microphoneDeviceId: event.target.value })}>
+            <option value="">System default</option>
+            {microphoneDevices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>)}
+          </select>
+        </label>
+        <label className="voice-setting" htmlFor="listening-timeout">
+          <span>Listening timeout: {Math.round(voiceSettings.listeningTimeoutMs / 1000)} seconds</span>
+          <input id="listening-timeout" type="range" min="3000" max="60000" step="1000" value={voiceSettings.listeningTimeoutMs} onChange={(event) => updateVoiceSettings({ listeningTimeoutMs: Number(event.target.value) })} />
+        </label>
         <label className="voice-setting wake-phrase-setting" htmlFor="wake-phrase">
-          <span>Wake phrase preference</span>
+          <span>Wake phrase</span>
           <input id="wake-phrase" maxLength={40} value={voiceSettings.wakeWord.phrase} onChange={(event) => updateVoiceSettings({ wakeWord: { phrase: event.target.value.trimStart().replace(/\s+/g, " ") } })} />
         </label>
       </div>
-      <div className="wake-word-notice"><span>WAKE WORD DETECTION: NOT ACTIVE</span><p>The phrase is saved for a future detector integration. JARVIS does not listen in the background; use the microphone button to start push-to-talk.</p></div>
+      <div className="wake-word-notice"><span>WAKE WORD ENGINE: {import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "LOCAL OPENWAKEWORD" : "BROWSER RECOGNITION"}</span><p>{import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "Microphone PCM is sent only to the configured loopback local voice service for wake detection. Verify /health before use." : "This uses browser Speech Recognition, which may use an online browser service and is not guaranteed offline/local."} No AI/Ollama request is made for wake-phrase detection.</p></div>
+      <div className="wake-word-notice">
+        <span>VOICE CAPABILITY CHECK</span>
+        <p>
+          Recognition: {(window.SpeechRecognition || window.webkitSpeechRecognition) ? "available in this browser" : "unavailable; manual text input is the fallback"}.
+          {" "}Speech synthesis: {(Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined) ? "available" : "unavailable"}.
+          {" "}Offline/local wake-word: {import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "configured for the local openWakeWord runtime; actual readiness requires /health" : "not established"}.
+        </p>
+      </div>
       <div className="voice-actions">
         <button className="primary-button" type="button" onClick={() => speakMessage("This is a preview of the selected JARVIS voice.")}>Preview voice</button>
         {isSpeaking && <button className="voice-stop-button" type="button" onClick={stopSpeaking}>Stop speaking</button>}
@@ -1630,7 +2297,7 @@ function VisionPanel({ apiUrl, sessionId, backendOnline, provider, providerStatu
       <FormattedText text={analysis} />
       <p className="vision-result-note">This is an interpretation of the uploaded image. JARVIS did not change your files or operate your device.</p>
     </section>}
-    <div className="vision-privacy"><span>IMAGE PRIVACY</span><p>{provider === "gemini" ? "The image is sent to the configured Gemini vision model for this request only. JARVIS does not save the image. Google API processing and retention follow Google's Gemini API terms." : "The image is sent to the configured local Ollama service for this request only. JARVIS does not save the image."}</p></div>
+    <div className="vision-privacy"><span>IMAGE PRIVACY</span><p>{provider === "openrouter" ? "The image is sent to the configured OpenRouter vision model for this request only. JARVIS does not save the image. Google API processing and retention follow Google's OpenRouter API terms." : "The image is sent to the configured local Ollama service for this request only. JARVIS does not save the image."}</p></div>
   </section>;
 }
 
@@ -1958,122 +2625,29 @@ function MissionsPanel({ tasks, agents, approvals, activity, onApproval, onContr
 }
 
 function MultiAgentMissionControl({ agents, backendOnline, statusReady }: { agents: AgentMissionState[]; backendOnline: boolean | null; statusReady: boolean }) {
-  const activeCount = agents.filter((agent) => ["running", "pending", "waiting_for_approval"].includes(agent.status)).length;
+  const healthyCount = agents.filter((agent) => agent.connectionStatus === "CONNECTED").length;
   return <section className="multi-agent-control">
-    <div className="agent-hub-heading"><div><span className="heading-kicker">SPECIALIST NETWORK / LIVE DESCRIPTORS</span><h3>Agent units</h3></div><span className={`agent-network-count ${backendOnline === false ? "offline" : backendOnline === true && statusReady ? "" : "checking"}`}><i />{backendOnline === false ? "NETWORK OFFLINE" : backendOnline === true && statusReady ? `${activeCount} ACTIVE / ${agents.length} REPORTED` : "SYNCING NETWORK"}</span></div>
+    <div className="agent-hub-heading"><div><span className="heading-kicker">SPECIALIST NETWORK / LIVE DESCRIPTORS</span><h3>Agent units</h3></div><span className={`agent-network-count ${backendOnline === false ? "offline" : backendOnline === true && statusReady ? "" : "checking"}`}><i />{backendOnline === false ? "NETWORK OFFLINE" : backendOnline === true && statusReady ? `${healthyCount} HEALTHY / ${agents.length} REPORTED` : "SYNCING NETWORK"}</span></div>
     {agents.length === 0 ? <div className="agent-hub-empty"><span className="empty-glyph">{backendOnline === false ? "!" : backendOnline === true && statusReady ? "◇" : "↻"}</span><div><strong>{backendOnline === false ? "Agent network unavailable" : backendOnline === true && statusReady ? "No agent descriptors reported" : "Establishing backend link"}</strong><p>{backendOnline === false ? "Agent availability cannot be read while the backend is offline." : backendOnline === true && statusReady ? "The backend returned no specialist units for this session." : "Agent status will be shown after the backend status feed responds."}</p></div></div> : <div className="agent-roster">
       {agents.map((agent, index) => <article className={`agent-roster-card agent-status-${agent.status.replace(/_/g, "-")}`} key={agent.id}>
         <div className="agent-unit-visual"><div className="agent-unit-ring" /><div className="agent-unit-core">{String(index + 1).padStart(2, "0")}</div><span className="agent-unit-cross">+</span></div>
         <div className="agent-roster-heading"><strong>{agent.name}</strong><span className={`tool-state ${stateClass(agent.status)}`} title={agent.status.replace(/_/g, " ")}>{agent.status.replace(/_/g, " ")}</span></div>
         <p className="agent-roster-description">{agent.description}</p>
         <div className="agent-capabilities">{agent.toolIds.map((toolId) => <span key={toolId}>{toolId.replace(/_/g, " ")}</span>)}</div>
+        <div className="agent-health-summary">
+          <span>Initialization: {agent.initializationStatus ?? "INITIALIZING"}</span>
+          <span>Connection: {agent.connectionStatus ?? "OFFLINE"}</span>
+          <span>Execution: {agent.executionStatus ?? "IDLE"}</span>
+          {agent.lastHeartbeat && <span>Heartbeat: {new Date(agent.lastHeartbeat).toLocaleTimeString()}</span>}
+        </div>
         <div className="agent-assignment-feed">
           {agent.assignedTasks.length === 0 ? <span className="agent-standby">No assignment reported</span> : agent.assignedTasks.map((assignment) => <div className="agent-assignment" key={`${assignment.taskId}:${assignment.stepId}`}>
             <strong>{assignment.taskTitle}</strong><span>{assignment.stepTitle} · {assignment.status.replace(/_/g, " ")}</span>
           </div>)}
         </div>
-        {agent.recentError && <p className="agent-output-error">The latest action could not be completed.</p>}
+        {agent.lastError || agent.recentError ? <p className="agent-output-error">{agent.lastError || "The latest action could not be completed."}</p> : null}
         <div className="agent-run-counts"><span><b>{agent.completedCount}</b> completed</span><span><b>{agent.failedCount}</b> failed</span></div>
       </article>)}
-    </div>}
-  </section>;
-}
-
-function ResearchPanel({
-  onPrompt,
-  tasks,
-  artifactUrl,
-  backendOnline,
-  geminiStatus
-}: {
-  onPrompt: (prompt: string) => void;
-  tasks: AgentTask[];
-  artifactUrl: (path: string) => string;
-  backendOnline: boolean | null;
-  geminiStatus: string;
-}) {
-  const [query, setQuery] = useState("");
-  const [selectedTaskId, setSelectedTaskId] = useState("");
-  const researchTasks = tasks.filter((task) => task.steps.some((step) => step.toolId === "web_research"));
-  const selectedTask = researchTasks.find((task) => task.id === selectedTaskId) ?? researchTasks[0];
-  const selectedResearch = selectedTask ? researchResultFromTask(selectedTask) : null;
-  const reportPath = selectedTask ? taskResearchPdfPath(selectedTask) : null;
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    const text = query.trim();
-    if (!text) return;
-    onPrompt(`Research this topic using retrieved source webpages and create a professional sourced PDF report: ${text}`);
-    setQuery("");
-  };
-  return <section className="wide-panel research-panel">
-    <div className="research-page-heading"><div><span className="heading-kicker">KNOWLEDGE / SOURCE-GROUNDED WORKFLOW</span><h2>Research desk.</h2><p>Prepare a real research request; source retrieval and report generation happen through the connected agent tools.</p></div><div className="research-link-status"><span className={backendOnline === true ? "connected" : backendOnline === false ? "offline" : "checking"}><i />API {backendOnline === true ? "CONNECTED" : backendOnline === false ? "OFFLINE" : "CHECKING"}</span><span><i />GEMINI {geminiStatus.toUpperCase()}</span></div></div>
-    <div className="research-hero"><div className="research-mark">⌕</div><div><span className="heading-kicker">WEB RESEARCH REQUEST</span><h3>What should JARVIS investigate?</h3><p>JARVIS searches current web sources, retrieves cited pages, and prepares an approval-gated PDF report.</p></div></div>
-    <form className="research-form" onSubmit={submit}><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Enter a research question or topic…" aria-label="Research topic" /><button className="primary-button" type="submit" disabled={!query.trim()}>Prepare request <span>↗</span></button></form>
-    <div className="research-disclaimer"><i>i</i><span>Research requires a configured Gemini key and verified source retrieval. Sourced findings, analysis, and estimates are shown separately; unavailable sources are not fabricated.</span></div>
-    <div className="research-history">
-      <div className="subsection-title"><span>RESEARCH HISTORY</span><span>{researchTasks.length.toString().padStart(2, "0")}</span></div>
-      {researchTasks.length === 0 ? <div className="activity-empty">{backendOnline === false ? "Research history unavailable while the backend is offline." : backendOnline === null ? "Waiting for the backend to report research history." : "No research tasks recorded in this session."}</div> : <div className="research-history-list">
-        {researchTasks.map((task) => <button
-          className={`research-history-item${task.id === selectedTask?.id ? " selected" : ""}`}
-          key={task.id}
-          onClick={() => setSelectedTaskId(task.id)}
-        >
-          <strong>{task.title}</strong>
-          <span>{task.status.replace(/_/g, " ")} · {new Date(task.createdAt).toLocaleString()}</span>
-          {task.error && <small>The research request could not be completed.</small>}
-        </button>)}
-      </div>}
-    </div>
-    {selectedTask && <div className="research-preview">
-      <div className="research-preview-heading">
-        <div><span className="heading-kicker">SOURCE-GROUNDED REPORT PREVIEW</span><h3>{selectedResearch?.query || selectedTask.title}</h3></div>
-        <span className={`tool-state ${stateClass(selectedTask.status)}`}>{selectedTask.status.replace(/_/g, " ")}</span>
-      </div>
-      {selectedTask.error && <div className="inline-error"><span>!</span>The research request could not be completed.</div>}
-      {!selectedResearch && !selectedTask.error && <div className="activity-empty">Research results will appear here only after search and webpage retrieval are verified.</div>}
-      {selectedResearch && <>
-        <div className="research-preview-block"><span className="research-label">AI-GENERATED SYNTHESIS</span><p>{selectedResearch.executiveSummary}</p></div>
-        <div className="research-preview-block">
-          <span className="research-label">RETRIEVED SOURCES &amp; SOURCED FINDINGS</span>
-          {selectedResearch.sources.map((source) => <article className="research-source-card" key={source.id}>
-            <a href={source.url} target="_blank" rel="noreferrer">{source.title} ↗</a>
-            <p>{source.summary}</p>
-            {source.sourcedFacts.length > 0 && <ul>{source.sourcedFacts.map((fact, index) => <li key={`${source.id}-${index}`}>{fact}</li>)}</ul>}
-          </article>)}
-        </div>
-        {selectedResearch.comparison.length > 0 && <div className="research-preview-block">
-          <span className="research-label">CROSS-SOURCE COMPARISON</span>
-          {selectedResearch.comparison.map((item, index) => <div className="research-comparison" key={`${item.dimension}-${index}`}>
-            <strong>{item.dimension}</strong>
-            {item.observations.map((observation, observationIndex) => <p key={`${item.dimension}-${observationIndex}`}>
-              <span>{selectedResearch.sources.find((source) => source.id === observation.sourceId)?.title || "Retrieved source"}:</span> {observation.statement}
-            </p>)}
-          </div>)}
-        </div>}
-        {selectedResearch.analysis.length > 0 && <div className="research-preview-block">
-          <span className="research-label">AI-GENERATED ANALYSIS</span>
-          <ul>{selectedResearch.analysis.map((item, index) => <li key={`analysis-${index}`}>{item}</li>)}</ul>
-        </div>}
-        {selectedResearch.estimates.length > 0 && <div className="research-preview-block">
-          <span className="research-label">ESTIMATES &amp; ASSUMPTIONS</span>
-          {selectedResearch.estimates.map((item, index) => <article className="research-estimate" key={`${item.label}-${index}`}>
-            <strong>{item.label}</strong><p>{item.value}</p>
-            {item.assumptions.length > 0 && <ul>{item.assumptions.map((assumption, assumptionIndex) => <li key={`${item.label}-${assumptionIndex}`}>{assumption}</li>)}</ul>}
-          </article>)}
-        </div>}
-        {selectedResearch.retrievalWarnings.length > 0 && <div className="research-preview-block">
-          <span className="research-label">SOURCES NOT FULLY RETRIEVED</span>
-          {selectedResearch.retrievalWarnings.map((warning) => <p className="research-warning" key={warning.url}>
-            <a href={warning.url} target="_blank" rel="noreferrer">{warning.title}</a> — {warning.status}
-          </p>)}
-        </div>}
-        {reportPath && <div className="research-artifact-actions">
-          <a className="research-pdf-preview" href={artifactUrl(`${reportPath}?preview=true`)} target="_blank" rel="noreferrer">Open PDF preview ↗</a>
-          <a className="artifact-download research-download" href={artifactUrl(reportPath)}>Download verified PDF report ↧</a>
-        </div>}
-        {!reportPath && selectedTask.steps.some((step) => step.toolId === "create_research_pdf" && step.status === "waiting_for_approval") &&
-          <p className="research-pending-approval">Report preview is ready. Review and approve PDF creation in the pending approvals panel.</p>}
-      </>}
     </div>}
   </section>;
 }

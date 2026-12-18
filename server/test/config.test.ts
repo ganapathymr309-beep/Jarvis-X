@@ -17,9 +17,24 @@ test("invalid AI_PROVIDER values fail with a clear configuration error", () => {
   );
 });
 
-test("Gemini can be selected explicitly through AI_PROVIDER", () => {
-  const environment = parseServerEnvironment({ AI_PROVIDER: "gemini" });
+test("OpenRouter can be selected explicitly through AI_PROVIDER", () => {
+  const environment = parseServerEnvironment({ AI_PROVIDER: "openrouter" });
 
-  assert.equal(environment.AI_PROVIDER, "gemini");
-  assert.equal(environment.GEMINI_API_KEY, undefined);
+  assert.equal(environment.AI_PROVIDER, "openrouter");
+  assert.equal(environment.OPENROUTER_API_KEY, undefined);
+});
+
+test("voice defaults use browser recognition and manual fallback", () => {
+  const environment = parseServerEnvironment({});
+
+  assert.equal(environment.VOICE_WAKE_ENGINE, "browser");
+  assert.equal(environment.VOICE_RECOGNITION_MODE, "browser");
+  assert.equal(environment.VOICE_RECOGNITION_FALLBACK, "manual");
+});
+
+test("invalid voice wake engines fail clearly", () => {
+  assert.throws(
+    () => parseServerEnvironment({ VOICE_WAKE_ENGINE: "offline" }),
+    /Invalid server environment: VOICE_WAKE_ENGINE/
+  );
 });

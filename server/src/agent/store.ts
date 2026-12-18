@@ -54,7 +54,7 @@ export class InMemoryAgentTaskStore implements AgentTaskStore {
 const agentTaskSchema = z.object({
   id: z.string().uuid(),
   sessionId: z.string().min(1).max(128),
-  provider: z.enum(["ollama", "gemini"]).optional(),
+  provider: z.enum(["ollama", "openrouter"]).optional(),
   conversationHistory: z.array(z.object({
     role: z.enum(["user", "assistant"]),
     content: z.string().max(8000)

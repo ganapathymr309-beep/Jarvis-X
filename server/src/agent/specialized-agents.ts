@@ -23,8 +23,8 @@ const builtInDescriptors: AgentDescriptor[] = [
   {
     id: "system",
     name: "System Agent",
-    description: "Searches and reads only explicitly approved local directories and provides safe read-only system information.",
-    toolIds: ["file_search", "file_read", "get_current_time"]
+    description: "Opens approved applications and provides safe access to explicitly approved local system resources.",
+    toolIds: ["file_search", "file_read", "get_current_time", "open_application", "close_application", "open_website"]
   },
   {
     id: "memory",
@@ -37,8 +37,20 @@ const builtInDescriptors: AgentDescriptor[] = [
 export class SpecializedAgentRegistry {
   private readonly agents = new Map<string, AgentDescriptor>();
   private readonly toolOwners = new Map<string, string>();
+  private readonly runtime = new Map<string, {
+    initializationStatus: "INITIALIZING" | "INITIALIZED";
+    connectionStatus: "CONNECTED" | "OFFLINE";
+    executionStatus: "IDLE" | "RUNNING" | "COMPLETED" | "FAILED";
+    lastHeartbeat?: string;
+    lastSuccessfulExecution?: string;
+    lastError?: string;
+  }>();
 
-  constructor(private readonly tools: ToolRegistry, additionalAgents: AgentDescriptor[] = []) {
+  constructor(
+    private readonly tools: ToolRegistry,
+    additionalAgents: AgentDescriptor[] = [],
+    private readonly healthCheck?: () => Promise<{ healthy: boolean; error?: string }>
+  ) {
     for (const descriptor of [...builtInDescriptors, ...additionalAgents]) {
       if (!/^[a-z][a-z0-9_-]{1,39}$/.test(descriptor.id) || !descriptor.name.trim() || !descriptor.description.trim()) {
         throw new Error("Specialized agents must define a valid ID, name, and description.");
@@ -55,11 +67,44 @@ export class SpecializedAgentRegistry {
         this.toolOwners.set(toolId, descriptor.id);
       }
       this.agents.set(descriptor.id, { ...descriptor, toolIds: availableTools });
+      this.runtime.set(descriptor.id, {
+        initializationStatus: "INITIALIZING",
+        connectionStatus: "OFFLINE",
+        executionStatus: "IDLE"
+      });
     }
   }
 
   describe() {
     return Array.from(this.agents.values(), (descriptor) => ({ ...descriptor, toolIds: [...descriptor.toolIds] }));
+  }
+
+  async describeStatus(healthOverride?: { healthy: boolean; error?: string }) {
+    let health: { healthy: boolean; error?: string };
+    try {
+      health = healthOverride ?? (this.healthCheck
+        ? await this.healthCheck()
+        : { healthy: false, error: "No provider health check configured." });
+    } catch (error) {
+      health = { healthy: false, error: error instanceof Error ? error.message : "Health check failed." };
+    }
+    const heartbeat = new Date().toISOString();
+
+    return Array.from(this.agents.values(), (descriptor) => {
+      const runtime = this.runtime.get(descriptor.id)!;
+      runtime.initializationStatus = "INITIALIZED";
+      runtime.connectionStatus = health.healthy ? "CONNECTED" : "OFFLINE";
+      runtime.lastHeartbeat = heartbeat;
+      if (health.healthy) runtime.lastError = undefined;
+      else runtime.lastError = health.error;
+      return {
+        ...descriptor,
+        toolIds: [...descriptor.toolIds],
+        status: health.healthy ? "connected" : "failed",
+        ...runtime,
+        lastError: runtime.lastError
+      };
+    });
   }
 
   agentForTool(toolId: string): SpecializedAgentId {
@@ -83,13 +128,29 @@ export class SpecializedAgentRegistry {
     return descriptor;
   }
 
-  execute(
+  async execute(
     agentId: SpecializedAgentId,
     toolId: string,
     input: unknown,
     context: ToolExecutionContext
   ) {
     this.assertCanHandle(agentId, toolId);
-    return this.tools.execute(toolId, input, context);
+    const runtime = this.runtime.get(agentId);
+    if (runtime) runtime.executionStatus = "RUNNING";
+    try {
+      const result = await this.tools.execute(toolId, input, context);
+      if (runtime) {
+        runtime.executionStatus = "COMPLETED";
+        runtime.lastSuccessfulExecution = new Date().toISOString();
+        runtime.lastError = undefined;
+      }
+      return result;
+    } catch (error) {
+      if (runtime) {
+        runtime.executionStatus = "FAILED";
+        runtime.lastError = error instanceof Error ? error.message : "Agent execution failed.";
+      }
+      throw error;
+    }
   }
 }

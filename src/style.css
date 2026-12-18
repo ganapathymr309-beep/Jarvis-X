@@ -56,6 +56,27 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(67, 213, 247
 
 .main-shell { width: calc(100% - 238px); min-width: 0; position: relative; z-index: 1; display: flex; flex-direction: column; }
 .topbar { height: 71px; flex: 0 0 71px; padding: 0 34px; border-bottom: 1px solid rgba(114, 160, 201, .1); display: flex; align-items: center; justify-content: space-between; background: rgba(6, 11, 19, .35); backdrop-filter: blur(15px); }
+.system-taskbar { height: 38px; flex: 0 0 38px; display: flex; align-items: center; gap: 18px; padding: 0 34px; border-bottom: 1px solid rgba(89, 185, 218, .12); background: rgba(5, 12, 21, .78); color: #7891a6; font: 8px var(--mono); letter-spacing: .08em; overflow-x: auto; }
+.system-taskbar-label { color: #55d8c0; white-space: nowrap; }
+.system-taskbar-label i { display: inline-block; width: 5px; height: 5px; margin-right: 7px; border-radius: 50%; background: #55d8c0; box-shadow: 0 0 8px #55d8c0; }
+.system-taskbar > div:not(.system-taskbar-label):not(.system-taskbar-loading) { display: flex; gap: 6px; white-space: nowrap; }
+.system-taskbar b { color: #d8e7ed; font-weight: 600; }
+.system-taskbar time { margin-left: auto; color: #60788d; white-space: nowrap; }
+.system-taskbar-loading { color: #60788d; }
+.system-dashboard { min-height: 520px; }
+.system-dashboard-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+.system-meter-card { padding: 16px; border: 1px solid rgba(103, 155, 190, .12); border-radius: 5px; background: rgba(8, 18, 29, .72); }
+.system-meter-card > div:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.system-meter-card span { color: #7893a8; font: 8px var(--mono); text-transform: uppercase; }
+.system-meter-card strong { color: #dcebf0; font: 18px var(--mono); }
+.system-meter-card small { display: block; margin-top: 8px; color: #667e91; font-size: 8px; line-height: 1.5; }
+.system-meter-track { height: 3px; margin-top: 14px; background: rgba(97, 145, 176, .12); overflow: hidden; }
+.system-meter-track i { display: block; height: 100%; background: #55d8c0; box-shadow: 0 0 8px rgba(85, 216, 192, .55); transition: width .4s ease; }
+.system-info-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
+.system-info-grid article { display: grid; gap: 6px; padding: 13px; border-top: 1px solid rgba(107,151,184,.12); }
+.system-info-grid span { color: #60788d; font: 8px var(--mono); }
+.system-info-grid strong { color: #a9bbc8; font-size: 11px; overflow-wrap: anywhere; }
+.system-dashboard-empty { margin-top: 20px; color: #7891a6; font-size: 11px; }
 .breadcrumb { display: flex; gap: 11px; align-items: center; font: 10px var(--mono); letter-spacing: .08em; }
 .breadcrumb span, .breadcrumb b { color: #596e85; font-weight: 400; }
 .breadcrumb strong { color: #b6c8dc; font-weight: 500; }
@@ -70,6 +91,30 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(67, 213, 247
 .stop-speech-control { padding: 7px 9px; border: 1px solid rgba(239, 124, 139, .3); border-radius: 3px; color: #f0a3ab; background: rgba(117, 41, 54, .16); font: 8px var(--mono); letter-spacing: .06em; cursor: pointer; }
 .stop-speech-control:hover { border-color: rgba(239, 124, 139, .65); background: rgba(117, 41, 54, .3); }
 .stop-speech-control span { margin-left: 4px; }
+.personal-lock-screen { min-height: 100vh; display: grid; place-items: center; overflow: hidden; background: #050913; color: #d8edf7; position: relative; }
+.personal-lock-ambient { position: absolute; width: 560px; height: 560px; border-radius: 50%; background: radial-gradient(circle, rgba(55, 190, 222, .12), transparent 68%); filter: blur(8px); }
+.personal-lock-card { position: relative; width: min(390px, calc(100vw - 32px)); padding: 34px; border: 1px solid rgba(95, 190, 220, .22); border-radius: 8px; background: linear-gradient(145deg, rgba(13, 29, 46, .96), rgba(6, 12, 22, .98)); box-shadow: 0 28px 90px rgba(0,0,0,.55), 0 0 55px rgba(53,168,203,.08); text-align: center; }
+.personal-lock-mark { margin: 0 auto 18px; width: 48px; height: 48px; }
+.personal-lock-card h1 { margin: 8px 0 7px; font: 500 24px "Space Grotesk", "Manrope", sans-serif; }
+.personal-lock-card p { margin: 0 auto 22px; color: #7892a5; font-size: 10px; line-height: 1.6; }
+.personal-lock-card form { display: grid; gap: 12px; text-align: left; }
+.personal-lock-card label { display: grid; gap: 6px; color: #7898ad; font: 8px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.personal-lock-card input { width: 100%; height: 44px; box-sizing: border-box; border: 1px solid rgba(94,170,205,.25); border-radius: 4px; background: rgba(3,10,18,.72); color: #dff6ff; text-align: center; font: 18px var(--mono); letter-spacing: .35em; outline: none; }
+.personal-lock-card input:focus { border-color: rgba(75,216,239,.58); box-shadow: 0 0 0 2px rgba(75,216,239,.08); }
+.personal-lock-card .primary-button { width: 100%; justify-content: center; min-height: 40px; }
+.personal-lock-message { padding: 8px 10px; border-left: 2px solid #e88991; color: #d5a5a9; background: rgba(232,137,145,.06); font-size: 9px; line-height: 1.5; }
+
+@media (max-width: 900px) {
+  .system-dashboard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .system-info-grid { grid-template-columns: 1fr; }
+  .system-taskbar { padding: 0 12px; gap: 12px; }
+}
+
+@media (max-width: 560px) {
+  .system-dashboard-grid { grid-template-columns: 1fr; }
+  .system-taskbar time { display: none; }
+}
+
 .page-content { width: 100%; max-width: 1640px; margin: 0 auto; padding: 31px 34px 22px; flex: 1; }
 .welcome-row { margin-bottom: 25px; display: flex; justify-content: space-between; align-items: flex-end; gap: 15px; }
 .eyebrow, .heading-kicker { color: #62809b; font: 9px var(--mono); letter-spacing: .14em; }
@@ -175,6 +220,8 @@ h1 em { color: #73d7f4; font-style: normal; font-weight: 600; text-shadow: 0 0 3
 .plan-result pre, .approval-preview pre { max-height: 150px; margin: 6px 0 0; padding: 8px; overflow: auto; border: 1px solid rgba(85, 154, 197, .12); background: rgba(4, 13, 23, .62); color: #99b5c8; font: 8px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .artifact-download { display: inline-block; margin-top: 7px; color: #70d7e9; font: 8px var(--mono); text-decoration: none; }
 .artifact-download:hover { color: #b0f3ff; text-decoration: underline; }
+.desktop-action-details { display: grid; gap: 3px; margin-top: 7px; padding: 6px 8px; border-left: 2px solid #2dd4bf; color: #9fb8c1; font: 7px var(--mono); line-height: 1.5; }
+.desktop-action-details span:last-child { color: #d7e4e8; }
 .plan-step-error, .tool-error { margin-top: 5px; color: #e88991; font-size: 8px; line-height: 1.4; }
 .approval-preview { margin-top: 8px; }
 .subsection-title { margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; color: #607790; font: 8px var(--mono); letter-spacing: .11em; }
@@ -237,6 +284,9 @@ h1 em { color: #73d7f4; font-style: normal; font-weight: 600; text-shadow: 0 0 3
 .system-value.bad { color: #ec838d; }.system-value.bad i { background: #f27b83; }
 .system-value.warm { color: #dec17c; }.system-value.warm i { background: #f4cb70; }
 .system-notice { margin-top: 9px; padding: 8px; border-left: 2px solid rgba(239, 129, 141, .6); color: #9f7c86; background: rgba(149, 49, 67, .08); font-size: 8px; line-height: 1.45; }
+.microphone-activation { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding: 8px; border: 1px solid rgba(107, 151, 184, .1); color: #72889c; font-size: 8px; line-height: 1.4; }
+.microphone-activation button { flex: 0 0 auto; padding: 5px 7px; border: 1px solid rgba(67, 213, 247, .25); border-radius: 3px; color: #79c7dc; background: rgba(17, 47, 63, .36); font: 7px var(--mono); cursor: pointer; }
+.microphone-activation button:hover { border-color: rgba(67, 213, 247, .6); color: #a7eaff; }
 .system-foot { margin-top: 9px; padding-top: 10px; border-top: 1px solid rgba(107, 151, 184, .1); display: flex; justify-content: space-between; color: #51677e; font: 7px var(--mono); letter-spacing: .08em; }
 .last-response-note { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid rgba(82, 177, 207, .12); border-radius: 4px; color: #7692a7; background: rgba(9, 23, 35, .6); font-size: 9px; }
 .note-mark { color: #6eccea; font-size: 13px; }

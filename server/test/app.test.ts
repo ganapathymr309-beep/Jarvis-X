@@ -11,8 +11,9 @@ import { InMemoryPersonalDataStore } from "../src/agent/personal-data-store.js";
 import { InMemoryAgentTaskStore } from "../src/agent/store.js";
 import { artifactDirectory, createAgentToolRegistry } from "../src/agent/tools.js";
 import type { AgentAI, AgentPlan, ToolDescriptor } from "../src/agent/types.js";
-import { GeminiService, GeminiServiceError, type GeminiProvider } from "../src/gemini-service.js";
+import { OpenRouterService, AIProviderError, type AIProvider } from "../src/openrouter-service.js";
 import { OllamaService } from "../src/ollama-service.js";
+import { PersonalAccessStore } from "../src/personal-access-store.js";
 
 class FixtureAgentAI implements AgentAI {
   async planTask(_request: string, _tools: ToolDescriptor[]): Promise<AgentPlan> {
@@ -38,14 +39,15 @@ type TestSavedMemory = {
 };
 
 async function withServer(
-  geminiService: GeminiProvider,
+  openrouterService: AIProvider,
   run: (baseUrl: string) => Promise<void>,
   agentEngine?: AgentEngine,
   personalDataStore?: InMemoryPersonalDataStore,
   memoryStore = new InMemoryMemoryStore(),
-  ollamaService?: GeminiProvider
+  ollamaService?: AIProvider
 ) {
-  const app = createApp(geminiService, agentEngine, personalDataStore, memoryStore, ollamaService);
+  const personalAccessStore = new PersonalAccessStore(":memory:");
+  const app = createApp(openrouterService, agentEngine, personalDataStore, memoryStore, ollamaService, personalAccessStore);
   const server = app.listen(0);
   await once(server, "listening");
   const address = server.address();
@@ -57,20 +59,21 @@ async function withServer(
     server.close();
     await once(server, "close");
     memoryStore.close();
+    personalAccessStore.close();
   }
 }
 
-test("empty chat input is rejected before the Gemini service is called", async () => {
+test("empty chat input is rejected before the OpenRouter service is called", async () => {
   let serviceCalled = false;
-  const geminiService: GeminiProvider = {
-    model: "gemini-4-hydrogen",
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
       serviceCalled = true;
-      throw new Error("Gemini must not be called for invalid input");
+      throw new Error("OpenRouter must not be called for invalid input");
     }
   };
-  await withServer(geminiService, async (baseUrl) => {
+  await withServer(openrouterService, async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -84,55 +87,118 @@ test("empty chat input is rejected before the Gemini service is called", async (
   });
 });
 
-test("missing Gemini configuration is reported as unavailable", async () => {
-  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+test("missing OpenRouter configuration is reported as unavailable", async () => {
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "gemini" })
+      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "openrouter" })
     });
     const payload = await response.json() as { error: { code: string } };
 
     assert.equal(response.status, 503);
-    assert.equal(payload.error.code, "GEMINI_NOT_CONFIGURED");
+    assert.equal(payload.error.code, "OPENROUTER_NOT_CONFIGURED");
   });
 });
 
-test("Gemini rate limits are returned as an explicit retryable API error", async () => {
-  const geminiService: GeminiProvider = {
-    model: "gemini-4-hydrogen",
+test("status endpoint reports provider connectivity, model availability, and session-scoped memory health", async () => {
+  const ollamaService: AIProvider = {
+    model: "llama3.2:3b",
+    configured: true,
+    async isAvailable() { return true; },
+    async isModelAvailable(model = "llama3.2:3b") { return model === "llama3.2:3b"; },
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
+    configured: true,
+    async isAvailable() { return true; },
+    async isModelAvailable() { return false; },
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+
+  await withServer(openrouterService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/status?sessionId=status-session`);
+    const status = await response.json() as {
+      backend: string;
+      providers: { ollama: { status: string }; openrouter: { status: string } };
+      memory: { status: string; scope: string; savedCount: number };
+      agents: Array<{ id: string }>;
+    };
+
+    assert.equal(response.status, 200);
+    assert.equal(status.backend, "Connected");
+    assert.equal(status.providers.ollama.status, "Connected");
+    assert.equal(status.providers.openrouter.status, "Model unavailable");
+    assert.equal(status.memory.status, "Connected");
+    assert.equal(status.memory.scope, "Session-scoped persistent SQLite memory");
+    assert.equal(status.memory.savedCount, 0);
+    assert.deepEqual(status.agents.map((agent) => agent.id), ["research", "productivity", "document", "system", "memory"]);
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("status endpoint degrades memory health when a SQLite retrieval check fails", async () => {
+  const memoryStore = new InMemoryMemoryStore();
+  memoryStore.list = async () => { throw new Error("SQLite read failed."); };
+  const ollamaService: AIProvider = {
+    model: "llama3.2:3b",
+    configured: true,
+    async isAvailable() { return true; },
+    async isModelAvailable() { return true; },
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
+    configured: false,
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+
+  await withServer(openrouterService, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/status?sessionId=status-session`, { headers: { "Connection": "close" } });
+    const status = await response.json() as { memory: { status: string; connected: boolean; error: string } };
+
+    assert.equal(response.status, 200);
+    assert.equal(status.memory.status, "Degraded");
+    assert.equal(status.memory.connected, false);
+    assert.equal(status.memory.error, "SQLite read failed.");
+  }, undefined, undefined, memoryStore, ollamaService);
+});
+
+test("OpenRouter rate limits are returned as an explicit retryable API error", async () => {
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
-      throw new GeminiServiceError(
-        "GEMINI_RATE_LIMITED",
-        "Gemini is rate limiting requests. Please wait a moment and try again.",
+      throw new AIProviderError(
+        "OPENROUTER_RATE_LIMITED",
+        "OpenRouter is rate limiting requests. Please wait a moment and try again.",
         429
       );
     }
   };
-  await withServer(geminiService, async (baseUrl) => {
+  await withServer(openrouterService, async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "gemini" })
+      body: JSON.stringify({ sessionId: "test-session", message: "Hello", provider: "openrouter" })
     });
     const payload = await response.json() as { error: { code: string } };
 
     assert.equal(response.status, 429);
-    assert.equal(payload.error.code, "GEMINI_RATE_LIMITED");
+    assert.equal(payload.error.code, "OPENROUTER_RATE_LIMITED");
   });
 });
 
-test("Ollama is the default and remains usable when Gemini quota is exhausted without provider fallback", async () => {
-  let geminiCalls = 0;
+test("Ollama is the default and remains usable when OpenRouter quota is exhausted without provider fallback", async () => {
+  let openrouterCalls = 0;
   let ollamaCalls = 0;
   let receivedOllamaMessages: Array<{ role: string; content: string }> = [];
-  const geminiService: GeminiProvider = {
-    model: "gemini-4-hydrogen",
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
-      geminiCalls += 1;
-      throw new GeminiServiceError("GEMINI_RATE_LIMITED", "Gemini quota exhausted.", 429);
+      openrouterCalls += 1;
+      throw new AIProviderError("OPENROUTER_RATE_LIMITED", "OpenRouter quota exhausted.", 429);
     }
   };
   const ollamaService = new OllamaService("http://127.0.0.1:11434", "mock-ollama", async (_input, init) => {
@@ -147,7 +213,7 @@ test("Ollama is the default and remains usable when Gemini quota is exhausted wi
   });
   ollamaService.isAvailable = async () => true;
 
-  await withServer(geminiService, async (baseUrl) => {
+  await withServer(openrouterService, async (baseUrl) => {
     const localResponse = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -161,32 +227,32 @@ test("Ollama is the default and remains usable when Gemini quota is exhausted wi
     assert.equal(localResponse.status, 200);
     assert.equal(localPayload.provider, "ollama");
     assert.match(localPayload.reply, /Local response/);
-    assert.equal(geminiCalls, 0);
+    assert.equal(openrouterCalls, 0);
     assert.ok(receivedOllamaMessages.some((message) => message.content.includes("concise answers")));
 
-    const explicitGeminiResponse = await fetch(`${baseUrl}/api/chat`, {
+    const explicitOpenRouterResponse = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: "provider-session", message: "Use Gemini", provider: "gemini" })
+      body: JSON.stringify({ sessionId: "provider-session", message: "Use OpenRouter", provider: "openrouter" })
     });
-    assert.equal(explicitGeminiResponse.status, 429);
-    assert.equal(geminiCalls, 1);
+    assert.equal(explicitOpenRouterResponse.status, 429);
+    assert.equal(openrouterCalls, 1);
     assert.equal(ollamaCalls, 1);
   }, undefined, undefined, undefined, ollamaService);
 });
 
-test("explicit Gemini selection routes to Gemini", async () => {
-  let geminiCalls = 0;
+test("explicit OpenRouter selection routes to OpenRouter", async () => {
+  let openrouterCalls = 0;
   let ollamaCalls = 0;
-  const geminiService: GeminiProvider = {
-    model: "gemini-4-hydrogen",
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
-      geminiCalls += 1;
-      return { reply: "Gemini response", interactionId: "gemini-interaction" };
+      openrouterCalls += 1;
+      return { reply: "OpenRouter response", interactionId: "openrouter-interaction" };
     }
   };
-  const ollamaService: GeminiProvider = {
+  const ollamaService: AIProvider = {
     model: "llama3.2:3b",
     configured: true,
     async generateReply() {
@@ -195,37 +261,38 @@ test("explicit Gemini selection routes to Gemini", async () => {
     }
   };
 
-  await withServer(geminiService, async (baseUrl) => {
+  await withServer(openrouterService, async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: "provider-session", message: "Use Gemini", provider: "gemini" })
+      body: JSON.stringify({ sessionId: "provider-session", message: "Use OpenRouter", provider: "openrouter" })
     });
     const payload = await response.json() as { provider: string; reply: string };
 
+    if (response.status !== 200) console.log("explicit-openrouter-response", response.status, payload);
     assert.equal(response.status, 200);
-    assert.equal(payload.provider, "gemini");
-    assert.equal(payload.reply, "Gemini response");
-    assert.equal(geminiCalls, 1);
+    assert.equal(payload.provider, "openrouter");
+    assert.equal(payload.reply, "OpenRouter response");
+    assert.equal(openrouterCalls, 1);
     assert.equal(ollamaCalls, 0);
   }, undefined, undefined, undefined, ollamaService);
 });
 
-test("Ollama connection failures do not trigger Gemini requests", async () => {
-  let geminiCalls = 0;
-  const geminiService: GeminiProvider = {
-    model: "gemini-4-hydrogen",
+test("Ollama connection failures do not trigger OpenRouter requests", async () => {
+  let openrouterCalls = 0;
+  const openrouterService: AIProvider = {
+    model: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
-      geminiCalls += 1;
-      return { reply: "Unexpected Gemini response", interactionId: "gemini-interaction" };
+      openrouterCalls += 1;
+      return { reply: "Unexpected OpenRouter response", interactionId: "openrouter-interaction" };
     }
   };
   const ollamaService = new OllamaService("http://localhost:11434", "llama3.2:3b", async () => {
     throw new TypeError("fetch failed");
   });
 
-  await withServer(geminiService, async (baseUrl) => {
+  await withServer(openrouterService, async (baseUrl) => {
     const response = await fetch(`${baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -233,9 +300,10 @@ test("Ollama connection failures do not trigger Gemini requests", async () => {
     });
     const payload = await response.json() as { error: { code: string } };
 
+    if (response.status !== 503) console.log("ollama-failure-response", response.status, payload);
     assert.equal(response.status, 503);
     assert.equal(payload.error.code, "OLLAMA_UNAVAILABLE");
-    assert.equal(geminiCalls, 0);
+    assert.equal(openrouterCalls, 0);
   }, undefined, undefined, undefined, ollamaService);
 });
 
@@ -251,7 +319,7 @@ test("agent task API returns persisted execution state and scopes task lists to 
     new Date(Date.now() + 60_000).toISOString(),
     new Date().toISOString()
   );
-  await withServer(new GeminiService(undefined, "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" }), async (baseUrl) => {
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen", "openrouter-4-hydrogen", { databasePath: ":memory:" }), async (baseUrl) => {
     const startedResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -281,8 +349,8 @@ test("agent task API returns persisted execution state and scopes task lists to 
     const statusResponse = await fetch(`${baseUrl}/api/status?sessionId=first-session`);
     const status = await statusResponse.json() as {
       defaultProvider: string;
-      providers: { ollama: { model: string }; gemini: { model: string } };
-      gemini: {
+      providers: { ollama: { model: string }; openrouter: { model: string } };
+      openrouter: {
         usage: {
           requestsPerDay: number;
           remainingRequestsToday: number;
@@ -296,9 +364,7 @@ test("agent task API returns persisted execution state and scopes task lists to 
     };
     assert.equal(status.defaultProvider, "ollama");
     assert.equal(status.providers.ollama.model, "llama3.2:3b");
-    assert.equal(status.gemini.usage.requestsPerDay, 0);
-    assert.equal(status.gemini.usage.remainingRequestsToday, 10);
-    assert.deepEqual(status.gemini.usage.limits, { requestsPerMinute: 3, requestsPerDay: 10, tokensPerMinute: 10_000 });
+    assert.equal(status.openrouter.model, "openrouter-4-hydrogen");
     assert.equal(status.managedTasks[0].title, "Prepare launch notes");
     assert.equal(status.managedTasks[0].priority, "normal");
     assert.equal(status.reminders[0].title, "Check the report");
@@ -331,7 +397,7 @@ test("agent task API returns persisted execution state and scopes task lists to 
     const engine = new AgentEngine(ai, createAgentToolRegistry(ai), new InMemoryAgentTaskStore());
     const requestId = randomUUID();
 
-    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
       const submit = (message: string) => fetch(`${baseUrl}/api/agent/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -366,19 +432,16 @@ test("agent task API returns persisted execution state and scopes task lists to 
     }, engine);
   });
 
-  test("a greeting submitted through the agent API produces one mocked Gemini generation", async () => {
-    const service = new GeminiService("mock-key", "gemini-4-hydrogen", "gemini-4-hydrogen", { databasePath: ":memory:" });
+  test("a greeting submitted through the agent API produces one mocked OpenRouter generation", async () => {
     let generationCalls = 0;
-    Object.defineProperty(service, "client", {
-      value: {
-        interactions: {
-          async create() {
-            generationCalls += 1;
-            return { output_text: "Hello! I'm JARVIS.", id: "mock-greeting" };
-          }
-        }
-      }
-    });
+    const service = new OpenRouterService("mock-key", "openrouter/test", "openrouter/test", "https://openrouter.ai/api/v1", (async (_input, init) => {
+      generationCalls += 1;
+      JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: "Hello! I'm JARVIS." } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }) as typeof fetch);
     const engine = new AgentEngine(service, createAgentToolRegistry(service), new InMemoryAgentTaskStore());
 
     await withServer(service, async (baseUrl) => {
@@ -388,7 +451,7 @@ test("agent task API returns persisted execution state and scopes task lists to 
         body: JSON.stringify({
           sessionId: "greeting-api-session",
           message: "Hello",
-          provider: "gemini",
+          provider: "openrouter",
           requestId: randomUUID()
         })
       });
@@ -436,7 +499,7 @@ test("agent approval API accepts its session ID and executes a reviewed document
   );
 
   try {
-    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
       const startResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -512,7 +575,7 @@ test("mission control API validates actions and cancels an approval-pending task
   );
 
   try {
-    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
       const startResponse = await fetch(`${baseUrl}/api/agent/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -575,7 +638,7 @@ test("PDF artifacts support inline preview and explicit download", async () => {
 
   try {
     await writeFile(artifactPath, bytes, { flag: "wx" });
-    await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+    await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
       const preview = await fetch(`${baseUrl}/api/agent/artifacts/${artifactId}?preview=true`);
       assert.equal(preview.status, 200);
       assert.match(preview.headers.get("content-disposition") ?? "", /^inline;/);
@@ -598,9 +661,9 @@ test("vision API sends a validated real PNG upload to the configured provider wi
   let receivedImage: Buffer | undefined;
   let receivedMimeType = "";
   let receivedQuestion = "";
-  const provider: GeminiProvider = {
-    model: "gemini-4-hydrogen",
-    visionModel: "gemini-4-hydrogen",
+  const provider: AIProvider = {
+    model: "openrouter-4-hydrogen",
+    visionModel: "openrouter-4-hydrogen",
     configured: true,
     async generateReply() {
       return { reply: "unused", interactionId: "unused" };
@@ -609,12 +672,12 @@ test("vision API sends a validated real PNG upload to the configured provider wi
       receivedImage = Buffer.from(bytes);
       receivedMimeType = mimeType;
       receivedQuestion = question;
-      return { analysis: "Visible image analysis from the provider.", model: "gemini-4-hydrogen" };
+      return { analysis: "Visible image analysis from the provider.", model: "openrouter-4-hydrogen" };
     }
   };
 
   await withServer(provider, async (baseUrl) => {
-    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe the uploaded image.", provider: "gemini" });
+    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe the uploaded image.", provider: "openrouter" });
     const response = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
       method: "POST",
       headers: { "Content-Type": "image/png" },
@@ -623,7 +686,7 @@ test("vision API sends a validated real PNG upload to the configured provider wi
     const payload = await response.json() as { analysis: string; model: string };
     assert.equal(response.status, 200);
     assert.equal(payload.analysis, "Visible image analysis from the provider.");
-    assert.equal(payload.model, "gemini-4-hydrogen");
+    assert.equal(payload.model, "openrouter-4-hydrogen");
     assert.deepEqual(receivedImage, image);
     assert.equal(receivedMimeType, "image/png");
     assert.equal(receivedQuestion, "Describe the uploaded image.");
@@ -648,13 +711,13 @@ test("vision API sends a validated real PNG upload to the configured provider wi
   });
 });
 
-test("vision API reports missing Gemini configuration instead of fabricating analysis", async () => {
+test("vision API reports missing OpenRouter configuration instead of fabricating analysis", async () => {
   const image = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
     "base64"
   );
-  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
-    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe this.", provider: "gemini" });
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
+    const query = new URLSearchParams({ sessionId: "vision-session", question: "Describe this.", provider: "openrouter" });
     const response = await fetch(`${baseUrl}/api/vision/analyze?${query}`, {
       method: "POST",
       headers: { "Content-Type": "image/png" },
@@ -662,13 +725,13 @@ test("vision API reports missing Gemini configuration instead of fabricating ana
     });
     const payload = await response.json() as { error: { code: string } };
     assert.equal(response.status, 503);
-    assert.equal(payload.error.code, "GEMINI_NOT_CONFIGURED");
+    assert.equal(payload.error.code, "OPENROUTER_NOT_CONFIGURED");
   });
 });
 
 test("memory API requires consent, scopes CRUD/search to the session, and rejects credential-like content", async () => {
   const store = new InMemoryMemoryStore();
-  await withServer(new GeminiService(undefined, "gemini-4-hydrogen"), async (baseUrl) => {
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
     const createUrl = `${baseUrl}/api/memories`;
     const createMemory = (body: Record<string, unknown>) => fetch(createUrl, {
       method: "POST",
