@@ -1728,6 +1728,7 @@ function App() {
       className={`app-shell${sidebarCollapsed ? " nav-collapsed" : ""}${interfacePreferences.showSidebar ? "" : " sidebar-hidden"}`}
       data-mode={themeMode}
       data-state={currentOrbState}
+      data-online={backendOnline === true ? "true" : backendOnline === false ? "false" : "checking"}
       data-animation={interfacePreferences.animationIntensity}
       data-core-style={interfacePreferences.coreStyle}
       data-layout={interfacePreferences.layout}
@@ -2162,13 +2163,74 @@ function PersonalAccessLock({ mode, apiUrl, onUnlocked, onSetup }: {
   );
 }
 
+function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    window.setTimeout(() => setCopyState("idle"), 1800);
+  };
+  const caption = copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : label;
+  return <button type="button" className={`copy-button copy-${copyState}`} onClick={() => void copy()} aria-label={copyState === "idle" ? `${label} to clipboard` : caption} title={`${label} to clipboard`}>
+    <span aria-hidden="true">{copyState === "copied" ? "✓" : "⧉"}</span><span>{caption}</span>
+    <span className="sr-only" role="status">{copyState === "idle" ? "" : caption}</span>
+  </button>;
+}
+
+const HASH_COMMENT_LANGUAGES = new Set(["py", "python", "sh", "bash", "shell", "zsh", "yaml", "yml", "toml", "rb", "ruby", "ps1", "powershell"]);
+const CODE_KEYWORDS = "const|let|var|function|return|if|else|elif|for|while|import|from|export|default|class|new|async|await|def|try|catch|except|finally|throw|raise|true|false|null|undefined|None|True|False|type|interface|extends|implements|in|of|with|as|lambda|yield|public|private|static|void|int|string|bool";
+
+function highlightCode(code: string, language: string) {
+  const hashComments = HASH_COMMENT_LANGUAGES.has(language.toLowerCase());
+  const pattern = new RegExp(`(${hashComments ? "#.*$|" : ""}\\/\\/.*$|\\/\\*[\\s\\S]*?\\*\\/|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`|\\b(?:${CODE_KEYWORDS})\\b|\\b\\d+(?:\\.\\d+)?\\b)`, "gm");
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  for (const match of code.matchAll(pattern)) {
+    const token = match[0];
+    const start = match.index ?? 0;
+    if (start > cursor) nodes.push(code.slice(cursor, start));
+    const kind = token.startsWith("//") || token.startsWith("/*") || token.startsWith("#") ? "comment" : /^["'`]/.test(token) ? "string" : /^\d/.test(token) ? "number" : "keyword";
+    nodes.push(<span className={`tok-${kind}`} key={start}>{token}</span>);
+    cursor = start + token.length;
+  }
+  if (cursor < code.length) nodes.push(code.slice(cursor));
+  return nodes;
+}
+
+function CodeBlock({ code, language }: { code: string; language: string }) {
+  return <figure className="code-block">
+    <figcaption><span>{language || "code"}</span><CopyButton text={code} label="Copy code" /></figcaption>
+    <pre><code>{highlightCode(code, language)}</code></pre>
+  </figure>;
+}
+
 function FormattedText({ text }: { text: string }) {
-  return <div className="formatted-text">{text.split(/\n/).map((line, index) => {
-    if (!line.trim()) return <div className="formatted-spacer" key={index} />;
-    if (/^\s*[-*]\s+/.test(line)) return <div className="formatted-list" key={index}><i /><span><InlineText text={line.replace(/^\s*[-*]\s+/, "")} /></span></div>;
-    if (/^#{1,3}\s+/.test(line)) return <strong className="formatted-heading" key={index}><InlineText text={line.replace(/^#{1,3}\s+/, "")} /></strong>;
-    return <p key={index}><InlineText text={line} /></p>;
-  })}</div>;
+  const lines = text.split(/\n/);
+  const blocks: React.ReactNode[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const fence = /^\s*```\s*([\w#+.-]*)\s*$/.exec(line);
+    if (fence) {
+      const codeLines: string[] = [];
+      let cursor = index + 1;
+      while (cursor < lines.length && !/^\s*```\s*$/.test(lines[cursor])) {
+        codeLines.push(lines[cursor]);
+        cursor += 1;
+      }
+      blocks.push(<CodeBlock key={index} code={codeLines.join("\n")} language={fence[1]} />);
+      index = cursor;
+      continue;
+    }
+    if (!line.trim()) blocks.push(<div className="formatted-spacer" key={index} />);
+    else if (/^\s*[-*]\s+/.test(line)) blocks.push(<div className="formatted-list" key={index}><i /><span><InlineText text={line.replace(/^\s*[-*]\s+/, "")} /></span></div>);
+    else if (/^#{1,3}\s+/.test(line)) blocks.push(<strong className="formatted-heading" key={index}><InlineText text={line.replace(/^#{1,3}\s+/, "")} /></strong>);
+    else blocks.push(<p key={index}><InlineText text={line} /></p>);
+  }
+  return <div className="formatted-text">{blocks}</div>;
 }
 
 function ChatPanel({
@@ -2237,7 +2299,10 @@ function ChatPanel({
               <div className="message-meta"><strong>{message.role === "assistant" ? "JARVIS" : "OPERATOR"}</strong><time>{new Date(message.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></div>
               {message.role === "assistant" && message.model && <small className="message-model" title={message.modelReason}>{message.provider === "openrouter" ? "OPENROUTER" : "OLLAMA"} · {message.model}</small>}
               <FormattedText text={message.content} />
-              {message.role === "assistant" && <button className="message-speak" onClick={() => speakMessage(message.content)} title="Speak response">▶ <span>Listen</span></button>}
+              {message.role === "assistant" && <div className="message-actions">
+                <button className="message-speak" onClick={() => speakMessage(message.content)} title="Speak response">▶ <span>Listen</span></button>
+                <CopyButton text={message.content} label="Copy response" />
+              </div>}
             </div>
           </article>
         ))}
@@ -2398,11 +2463,16 @@ function SystemDashboardPanel({ metrics }: { metrics: SystemMetrics | null }) {
     <section className="wide-panel system-dashboard">
       <div className="section-heading"><div><span className="heading-kicker">SYSTEM / LIVE TELEMETRY</span><h2>System Dashboard</h2></div><span className="settings-chip">REFRESH 3 SEC</span></div>
       <div className="system-dashboard-grid">
-        {cards.map((card) => <article className="system-meter-card" key={card.label}>
-          <div><span>{card.label}</span><strong>{card.value}</strong></div>
-          <div className="system-meter-track"><i style={{ width: `${Math.max(0, Math.min(100, card.percent))}%` }} /></div>
-          <small>{card.detail}</small>
-        </article>)}
+        {cards.map((card) => {
+          const available = card.value !== "Unavailable";
+          const percent = available ? Math.max(0, Math.min(100, card.percent)) : 0;
+          return <article className={`system-meter-card${available ? "" : " meter-unavailable"}${percent >= 85 ? " meter-high" : ""}`} key={card.label}>
+            <div className="system-gauge" style={{ "--value": percent } as CSSProperties & { "--value": number }} role="img" aria-label={`${card.label}: ${card.value}`}>
+              <strong>{available ? `${Math.round(percent)}%` : "—"}</strong>
+            </div>
+            <div className="system-meter-copy"><span>{card.label}</span><b>{card.value}</b><small>{card.detail}</small></div>
+          </article>;
+        })}
       </div>
       <div className="system-info-grid">
         <article><span>HOST</span><strong>{metrics.hostname}</strong></article>
