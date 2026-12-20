@@ -1,18 +1,19 @@
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, mkdirSync, appendFileSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import { accessSync, constants, mkdirSync, appendFileSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type DesktopAction = {
-  action: "open_app" | "close_app" | "open_url" | "open_folder" | "open_contact_chat";
+  action: "open_app" | "close_app" | "open_url" | "open_folder" | "open_file" | "open_contact_chat";
   applicationId?: string;
   url?: string;
   folder?: string;
+  filePath?: string;
   phone?: string;
   browserId?: string;
 };
 
-type ApplicationDefinition = {
+export type ApplicationDefinition = {
   command: string;
   args?: string[];
   protocol?: string;
@@ -20,6 +21,27 @@ type ApplicationDefinition = {
   candidates?: string[];
   processName?: string;
   displayName?: string;
+  elevated?: boolean;
+};
+
+export type ApplicationRegistryEntry = {
+  id: string;
+  displayName: string;
+  executablePath?: string;
+  args?: string[];
+  processName?: string;
+  installed: boolean;
+  custom: boolean;
+  elevated: boolean;
+};
+
+export type CustomApplication = {
+  id: string;
+  displayName: string;
+  executablePath: string;
+  args?: string[];
+  processName?: string;
+  elevated?: boolean;
 };
 
 export const APPLICATION_IDS = [
@@ -53,8 +75,12 @@ export const APPLICATIONS: Record<(typeof APPLICATION_IDS)[number], ApplicationD
     displayName: "Microsoft Edge"
   },
   vscode: {
-    command: "code.cmd",
-    candidates: [join(localAppData, "Programs", "Microsoft VS Code", "bin", "code.cmd")],
+    command: "Code.exe",
+    candidates: [
+      join(localAppData, "Programs", "Microsoft VS Code", "Code.exe"),
+      join(programFiles, "Microsoft VS Code", "Code.exe"),
+      join(programFilesX86, "Microsoft VS Code", "Code.exe")
+    ],
     processName: "Code.exe",
     displayName: "Visual Studio Code"
   },
@@ -75,12 +101,91 @@ export const APPLICATIONS: Record<(typeof APPLICATION_IDS)[number], ApplicationD
   telegram: { command: "explorer.exe", args: ["tg:"] }
 };
 
-export function validateDesktopAction(action: DesktopAction) {
+function customApplicationsFile() {
+  return process.env.JARVIS_APPLICATIONS_FILE;
+}
+
+export function loadCustomApplications(): CustomApplication[] {
+  const file = customApplicationsFile();
+  if (!file) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is CustomApplication => {
+      if (!entry || typeof entry !== "object") return false;
+      const application = entry as CustomApplication;
+      return typeof application.id === "string" &&
+        /^[a-z0-9_-]{1,80}$/i.test(application.id) &&
+        typeof application.displayName === "string" &&
+        application.displayName.trim().length > 0 &&
+        typeof application.executablePath === "string" &&
+        isAbsolute(application.executablePath) &&
+        extname(application.executablePath).toLowerCase() === ".exe" &&
+        (application.processName === undefined ||
+          (typeof application.processName === "string" &&
+            /^[a-zA-Z0-9._-]{1,128}$/.test(application.processName)));
+    }).map((entry) => ({
+      ...entry,
+      id: entry.id.toLowerCase(),
+      displayName: entry.displayName.trim().slice(0, 80),
+      executablePath: resolve(entry.executablePath),
+      args: Array.isArray(entry.args)
+        ? entry.args.filter((arg): arg is string => typeof arg === "string").slice(0, 20)
+        : undefined,
+      elevated: entry.elevated === true
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomApplications(applications: CustomApplication[]) {
+  const file = customApplicationsFile();
+  if (!file) throw new Error("The application registry file is unavailable.");
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(applications, null, 2), "utf8");
+}
+
+export function getApplicationRegistry(): ApplicationRegistryEntry[] {
+  const builtIn = APPLICATION_IDS.map((id) => {
+    const target = APPLICATIONS[id];
+    return {
+      id,
+      displayName: target.displayName ?? applicationName(id),
+      executablePath: findApplication(id),
+      processName: target.processName,
+      installed: Boolean(findApplication(id)),
+      custom: false,
+      elevated: false
+    };
+  });
+  const custom = loadCustomApplications().map((entry) => ({
+    id: entry.id,
+    displayName: entry.displayName,
+    executablePath: entry.executablePath,
+    processName: entry.processName,
+    installed: executableExists(entry.executablePath),
+    custom: true,
+    elevated: entry.elevated === true
+  }));
+  return [...builtIn, ...custom];
+}
+
+export function resolveApplicationIdFromName(name: string) {
+  const normalized = name.trim().replace(/\s+/g, " ").toLowerCase();
+  return getApplicationRegistry().find((entry) =>
+    entry.displayName.trim().replace(/\s+/g, " ").toLowerCase() === normalized
+  )?.id;
+}
+
+export function validateDesktopAction(action: DesktopAction, approvedDirectories: string[] = []) {
   if (action.action === "open_app") {
-    return typeof action.applicationId === "string" && Object.hasOwn(APPLICATIONS, action.applicationId);
+    return typeof action.applicationId === "string" &&
+      getApplicationRegistry().some((entry) => entry.id === action.applicationId);
   }
   if (action.action === "close_app") {
-    return typeof action.applicationId === "string" && Object.hasOwn(APPLICATIONS, action.applicationId);
+    return typeof action.applicationId === "string" &&
+      getApplicationRegistry().some((entry) => entry.id === action.applicationId);
   }
   if (action.action === "open_url") {
     if (typeof action.url !== "string") return false;
@@ -90,21 +195,63 @@ export function validateDesktopAction(action: DesktopAction) {
       return url.protocol === "https:" || url.protocol === "http:";
     } catch { return false; }
   }
-  if (action.action === "open_folder") return typeof action.folder === "string";
+  if (action.action === "open_folder") {
+    return typeof action.folder === "string" && validateApprovedFolder(action.folder, approvedDirectories);
+  }
+  if (action.action === "open_file") {
+    return typeof action.filePath === "string" && validateApprovedFile(action.filePath, approvedDirectories);
+  }
   if (action.action === "open_contact_chat") {
     return typeof action.phone === "string" && /^\+[1-9]\d{7,14}$/.test(action.phone);
   }
   return false;
 }
 
-export async function executeDesktopAction(action: DesktopAction): Promise<{ succeeded: boolean; message: string }> {
-  if (!validateDesktopAction(action)) {
+export function validateApprovedFolder(folder: string, approvedDirectories: string[]) {
+  if (!isAbsolute(folder) || approvedDirectories.length === 0) return false;
+  try {
+    const target = realpathSync.native(resolve(folder));
+    return approvedDirectories.some((root) => {
+      const canonicalRoot = realpathSync.native(resolve(root));
+      const pathFromRoot = relative(canonicalRoot, target);
+      return pathFromRoot === "" ||
+        (pathFromRoot !== ".." && !pathFromRoot.startsWith(`..${sep}`) && !isAbsolute(pathFromRoot));
+    });
+  } catch {
+    return false;
+  }
+
+}
+
+export function validateApprovedFile(filePath: string, approvedDirectories: string[]) {
+  if (!isAbsolute(filePath) || approvedDirectories.length === 0) return false;
+  try {
+    const target = realpathSync.native(resolve(filePath));
+    accessSync(target, constants.R_OK);
+    return approvedDirectories.some((root) => {
+      const canonicalRoot = realpathSync.native(resolve(root));
+      const pathFromRoot = relative(canonicalRoot, target);
+      return pathFromRoot !== ".." &&
+        !pathFromRoot.startsWith(`..${sep}`) &&
+        !isAbsolute(pathFromRoot);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function executeDesktopAction(
+  action: DesktopAction,
+  approvedDirectories: string[] = []
+): Promise<{ succeeded: boolean; message: string }> {
+  if (!validateDesktopAction(action, approvedDirectories)) {
     return fail("The requested desktop action is not supported or was rejected.");
   }
+
   try {
     if (action.action === "close_app") {
-      const applicationId = action.applicationId as (typeof APPLICATION_IDS)[number];
-      const processName = APPLICATIONS[applicationId].processName;
+      const applicationId = action.applicationId!;
+      const processName = applicationDefinition(applicationId)?.processName;
       if (!processName) return fail(`${applicationName(applicationId)} cannot be closed safely.`);
       await closeProcess(processName);
       const message = `${applicationName(applicationId)} close request submitted.`;
@@ -112,8 +259,12 @@ export async function executeDesktopAction(action: DesktopAction): Promise<{ suc
       return { succeeded: true, message };
     }
     if (action.action === "open_app") {
-      const applicationId = action.applicationId as (typeof APPLICATION_IDS)[number];
-      const target = APPLICATIONS[applicationId];
+      const applicationId = action.applicationId!;
+      const target = applicationDefinition(applicationId);
+      if (!target) return fail(`${applicationName(applicationId)} is not in the approved application registry.`);
+      if (target.elevated) {
+        return fail(`${applicationName(applicationId)} requires elevation confirmation and cannot be launched by voice without an explicit desktop approval.`);
+      }
       if (target.protocol && !protocolRegistered(target.protocol, target.appxPackage)) {
         return fail(`${applicationName(applicationId)} is not installed or its protocol handler is unavailable.`);
       }
@@ -142,6 +293,20 @@ export async function executeDesktopAction(action: DesktopAction): Promise<{ suc
       if (!resolved) return fail("Windows Explorer could not be found.");
       await launch(resolved, [action.folder!]);
     }
+    if (action.action === "open_file") {
+      const filePath = action.filePath!;
+      if (extname(filePath).toLowerCase() === ".py") {
+        const vscode = findApplication("vscode");
+        if (vscode) {
+          await launch(vscode, [filePath]);
+          return { succeeded: true, message: "The Python file was opened in Visual Studio Code." };
+        }
+      }
+      const explorer = resolveExecutable("explorer.exe", [join(systemRoot, "explorer.exe")]);
+      if (!explorer) return fail("Windows Explorer could not be found.");
+      await launch(explorer, [filePath]);
+      return { succeeded: true, message: "The file was opened with its associated Windows application." };
+    }
     if (action.action === "open_contact_chat") {
       const resolved = resolveExecutable("explorer.exe", [join(systemRoot, "explorer.exe")]);
       if (!resolved) return fail("Windows Explorer could not be found.");
@@ -156,19 +321,33 @@ export async function executeDesktopAction(action: DesktopAction): Promise<{ suc
 }
 
 export function findApplication(applicationId: string) {
-    if (!Object.hasOwn(APPLICATIONS, applicationId)) return undefined;
-    const target = APPLICATIONS[applicationId as (typeof APPLICATION_IDS)[number]];
-    return resolveExecutable(target.command, target.candidates);
+    const target = applicationDefinition(applicationId);
+    return target ? resolveExecutable(target.command, target.candidates) : undefined;
 }
 
 export function checkApplicationStatus(applicationId: string) {
-    if (process.platform !== "win32" || !Object.hasOwn(APPLICATIONS, applicationId)) return false;
-    const processName = APPLICATIONS[applicationId as (typeof APPLICATION_IDS)[number]].processName;
+    if (process.platform !== "win32") return false;
+    const processName = applicationDefinition(applicationId)?.processName;
     if (!processName) return false;
     const tasklist = join(systemRoot, "System32", "tasklist.exe");
     if (!executableExists(tasklist)) return false;
     const result = spawnSync(tasklist, ["/FI", `IMAGENAME eq ${processName}`, "/NH", "/FO", "CSV"], { windowsHide: true, encoding: "utf8" });
     return result.status === 0 && !/INFO:/.test(result.stdout) && result.stdout.trim().length > 0;
+}
+
+function applicationDefinition(applicationId: string): ApplicationDefinition | undefined {
+  if (Object.hasOwn(APPLICATIONS, applicationId)) {
+    return APPLICATIONS[applicationId as (typeof APPLICATION_IDS)[number]];
+  }
+  const custom = loadCustomApplications().find((entry) => entry.id === applicationId);
+  if (!custom) return undefined;
+  return {
+    command: custom.executablePath,
+    args: custom.args,
+    processName: custom.processName,
+    displayName: custom.displayName,
+    elevated: custom.elevated
+  };
 }
 
 export async function openWebsite(url: string, browserId?: "chrome" | "edge") {
@@ -239,7 +418,6 @@ function protocolRegistered(protocol: string, appxPackage?: string) {
 function launch(command: string, args: string[] = []) {
   return new Promise<void>((resolve, reject) => {
     const child = spawn(command, args, {
-      shell: process.platform === "win32" && [".cmd", ".bat"].includes(`.${basename(command).split(".").pop()?.toLowerCase()}`),
       detached: true,
       windowsHide: false,
       stdio: "ignore"

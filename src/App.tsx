@@ -1,10 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, FormEvent } from "react";
-import { loadVoiceSettings } from "./voice/config";
+import { isLoopbackServiceUrl, loadVoiceSettings } from "./voice/config";
 import type { VoiceSettings } from "./voice/config";
 import { microphoneStatusFromError, microphoneStatusFromPermission } from "./voice/microphone";
 import type { MicrophoneStatus } from "./voice/microphone";
 import { readChatEventStream } from "./chat-stream";
+import { ClockSettingsPanel, GlobalClock } from "./WorldClock";
+import { DEFAULT_CLOCK_PREFERENCES, normalizeClockPreferences } from "./world-clock";
+import type { ClockPreferences } from "./world-clock";
+import { classifyRequestMode, detectJarvisMode, jarvisModeDescription, jarvisModeLabel } from "./jarvis-mode";
+import type { JarvisMode } from "./jarvis-mode";
+import { CameraPanel } from "./CameraPanel";
+import type { CameraStatus } from "./camera";
+import { DesktopPanel } from "./DesktopPanel";
+import { transitionVoiceState } from "./voice/state";
+import type { VoiceState } from "./voice/state";
+import { SystemPermissionsPanel } from "./SystemPermissionsPanel";
+import { ApplicationsPanel } from "./ApplicationsPanel";
+import { FilesPanel } from "./FilesPanel";
 
 type OrbState = "idle" | "listening" | "thinking" | "processing" | "executing" | "approval" | "paused" | "success" | "speaking" | "error";
 type AIProviderId = "auto" | "ollama" | "openrouter";
@@ -23,7 +36,17 @@ type PersonalPreferences = {
   wakeWordEnabled: boolean;
   layoutConfiguration: Record<string, unknown>;
 };
-type Message = { id: string; role: "user" | "assistant"; content: string; at: string; taskId?: string };
+type JarvisInterfacePreferences = {
+  adaptiveColors: boolean;
+  animationIntensity: "low" | "balanced" | "high";
+  coreStyle: "orbital" | "minimal";
+  layout: "immersive" | "compact";
+  showClock: boolean;
+  showSidebar: boolean;
+  ambientEffects: boolean;
+  reducedMotion: boolean;
+};
+type Message = { id: string; role: "user" | "assistant"; content: string; at: string; taskId?: string; provider?: string; model?: string; modelReason?: string };
 type Activity = { id?: string; title?: string; detail?: string; state?: string; at?: string };
 type ToolRun = { id?: string; name?: string; toolId?: string; taskTitle?: string; status?: string; at?: string; result?: unknown; error?: string };
 type ReminderItem = { id: string; title: string; note?: string; remindAt: string; state: "scheduled" | "due" };
@@ -82,6 +105,7 @@ type AgentTask = {
   id: string;
   sessionId: string;
   provider?: AIProviderId;
+  model?: string;
   request: string;
   title: string;
   status: string;
@@ -104,9 +128,98 @@ type SystemMetrics = {
   memory: { usedBytes: number; freeBytes: number; totalBytes: number; usagePercent: number };
   disk: { drive: string; usedBytes: number; freeBytes: number; totalBytes: number; usagePercent: number } | null;
   battery: { percent: number; pluggedIn: boolean; charging: boolean; statusCode: number } | null;
+  gpu: { name: string; usedBytes: number; totalBytes: number; usagePercent: number; computePercent: number | null } | null;
   network: Array<{ name: string; address: string; family: string }>;
   uptimeSeconds: number;
 };
+type LocalModelItem = {
+  name: string;
+  sizeBytes: number;
+  modifiedAt?: string;
+  details?: { family?: string; parameterSize?: string; quantizationLevel?: string; contextLength?: number };
+  capabilities?: string[];
+  loaded?: boolean;
+  sizeVramBytes?: number;
+  lastUsedAt?: string;
+};
+type OllamaModelsPayload = {
+  status: string;
+  activeModel: string;
+  activeModelAvailable: boolean;
+  defaultModel: string;
+  loadedModels: Array<{ name: string; sizeBytes: number; sizeVramBytes?: number; expiresAt?: string }>;
+  models: LocalModelItem[];
+  unavailableModels: Array<{ name: string; lastSeenAt: string }>;
+  preferences: OllamaModelPreferences;
+  recommendations: Array<{ model: string; type: string }>;
+  benchmarks: Array<{ model: string; results: Record<string, unknown>; completedAt: string }>;
+};
+type OllamaModelPreferences = {
+  defaultModel: string;
+  automaticRouting: boolean;
+  keepAlive: string;
+  agentModels: Record<string, string>;
+};
+type ModelPreflight = {
+  model: string;
+  installed: boolean;
+  estimatedSizeBytes: number;
+  sizeSource: string;
+  resources: {
+    freeRamBytes: number;
+    totalRamBytes: number;
+    gpu: SystemMetrics["gpu"];
+    freeVramBytes: number | null;
+    diskDrive: string | null;
+    diskSource: string | null;
+    diskFreeBytes: number | null;
+    estimatedRuntimeBytes: number;
+    estimateNote: string;
+  };
+  canDownload: boolean;
+  canLoad: boolean;
+  cpuFallbackPossible: boolean;
+  diskCheck: string;
+};
+type ModelBenchmarkJob = {
+  jobId: string;
+  model: string;
+  status: "running" | "cancelling" | "completed" | "failed" | "cancelled";
+  progress: { completed: number; total: number };
+  result?: Record<string, unknown>;
+  error?: string;
+};
+type ModelBenchmarkSummary = {
+  passed: number;
+  total: number;
+  averageLatencyMs: number | null;
+  averageTokensPerSecond: number | null;
+  peakRamUsedBytes: number | null;
+  peakGpuMemoryUsedBytes: number | null;
+};
+function summarizeModelBenchmark(value: unknown): ModelBenchmarkSummary | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const result = value as Record<string, unknown>;
+  const tests = Array.isArray(result.tests) ? result.tests.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item))) : [];
+  const resources = result.resources && typeof result.resources === "object" && !Array.isArray(result.resources)
+    ? result.resources as Record<string, unknown>
+    : {};
+  const peak = resources.peak && typeof resources.peak === "object" && !Array.isArray(resources.peak)
+    ? resources.peak as Record<string, unknown>
+    : {};
+  const average = (key: string) => {
+    const values = tests.map((test) => test[key]).filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+    return values.length ? values.reduce((sum, item) => sum + item, 0) / values.length : null;
+  };
+  return {
+    passed: typeof result.completed === "number" ? result.completed : tests.filter((test) => test.passed === true).length,
+    total: typeof result.total === "number" ? result.total : tests.length,
+    averageLatencyMs: average("latencyMs"),
+    averageTokensPerSecond: average("tokensPerSecond"),
+    peakRamUsedBytes: typeof peak.ramUsedBytes === "number" ? peak.ramUsedBytes : null,
+    peakGpuMemoryUsedBytes: typeof peak.gpuMemoryUsedBytes === "number" ? peak.gpuMemoryUsedBytes : null
+  };
+}
 function desktopResultDetails(step: AgentStep) {
   if (!["open_application", "close_application", "open_website"].includes(step.toolId) || typeof step.result !== "object" || step.result === null) return null;
   const result = step.result as Record<string, unknown>;
@@ -120,6 +233,7 @@ function desktopResultDetails(step: AgentStep) {
 }
 type Task = AgentTask;
 type StatusPayload = {
+  localModelIntelligence?: OllamaModelPreferences;
   providers?: {
     ollama?: { status?: string; model?: string; error?: string };
     openrouter?: { status?: string; model?: string; error?: string };
@@ -191,6 +305,46 @@ const INTERACTION_PREFIX = "jarvis.openrouter.interaction";
 const PROVIDER_KEY = "jarvis.ai.provider";
 const API_KEY = "jarvis.api.base";
 const VOICE_SETTINGS_KEY = "jarvis.voice.settings";
+const CLOCK_SETTINGS_KEY = "jarvis.clock.settings";
+const INTERFACE_SETTINGS_KEY = "jarvis.interface.settings";
+const DEFAULT_INTERFACE_PREFERENCES: JarvisInterfacePreferences = {
+  adaptiveColors: true,
+  animationIntensity: "balanced",
+  coreStyle: "orbital",
+  layout: "immersive",
+  showClock: true,
+  showSidebar: true,
+  ambientEffects: true,
+  reducedMotion: false
+};
+function normalizeInterfacePreferences(value: unknown): JarvisInterfacePreferences {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { ...DEFAULT_INTERFACE_PREFERENCES };
+  const saved = value as Partial<JarvisInterfacePreferences>;
+  return {
+    adaptiveColors: typeof saved.adaptiveColors === "boolean" ? saved.adaptiveColors : DEFAULT_INTERFACE_PREFERENCES.adaptiveColors,
+    animationIntensity: saved.animationIntensity === "low" || saved.animationIntensity === "high" ? saved.animationIntensity : "balanced",
+    coreStyle: saved.coreStyle === "minimal" ? "minimal" : "orbital",
+    layout: saved.layout === "compact" ? "compact" : "immersive",
+    showClock: typeof saved.showClock === "boolean" ? saved.showClock : DEFAULT_INTERFACE_PREFERENCES.showClock,
+    showSidebar: typeof saved.showSidebar === "boolean" ? saved.showSidebar : DEFAULT_INTERFACE_PREFERENCES.showSidebar,
+    ambientEffects: typeof saved.ambientEffects === "boolean" ? saved.ambientEffects : DEFAULT_INTERFACE_PREFERENCES.ambientEffects,
+    reducedMotion: typeof saved.reducedMotion === "boolean" ? saved.reducedMotion : DEFAULT_INTERFACE_PREFERENCES.reducedMotion
+  };
+}
+function loadGuestInterfacePreferences(): JarvisInterfacePreferences {
+  try {
+    return normalizeInterfacePreferences(JSON.parse(localStorage.getItem(INTERFACE_SETTINGS_KEY) || "null"));
+  } catch {
+    return { ...DEFAULT_INTERFACE_PREFERENCES };
+  }
+}
+function loadGuestClockPreferences(): ClockPreferences {
+  try {
+    return normalizeClockPreferences(JSON.parse(localStorage.getItem(CLOCK_SETTINGS_KEY) || "null"));
+  } catch {
+    return { ...DEFAULT_CLOCK_PREFERENCES };
+  }
+}
 const initialMessages = (): Message[] => {
   try {
     const stored = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]") as Message[];
@@ -210,7 +364,11 @@ function getSessionId() {
   return id;
 }
 
-const initialApiBase = () => import.meta.env.VITE_API_BASE_URL || localStorage.getItem(API_KEY) || "";
+const initialApiBase = () =>
+  import.meta.env.VITE_API_BASE_URL ||
+  localStorage.getItem(API_KEY) ||
+  window.jarvisDesktop?.apiBase ||
+  "";
 
 const navigation = [
   { label: "Home", title: "Command Center", icon: "home", group: "Command" },
@@ -218,8 +376,12 @@ const navigation = [
   { label: "Missions", title: "Mission Control", icon: "mission", group: "Command" },
   { label: "Vision", title: "Computer Vision", icon: "vision", group: "Intelligence" },
   { label: "Memory", title: "Memory Vault", icon: "memory", group: "Intelligence" },
+  { label: "Offline Intelligence", title: "Offline Intelligence", icon: "offline", group: "Intelligence" },
   { label: "Task Manager", title: "Task Manager", icon: "tasks", group: "Operations" },
+  { label: "Files", title: "Files", icon: "files", group: "Operations" },
+  { label: "Applications", title: "Applications", icon: "settings", group: "Operations" },
   { label: "System Dashboard", title: "System Dashboard", icon: "dashboard", group: "System" },
+  { label: "System Permissions", title: "System Permissions", icon: "settings", group: "System" },
   { label: "Settings", title: "System Settings", icon: "settings", group: "System" }
 ];
 
@@ -229,8 +391,12 @@ const pageMastheads: Record<string, { scope: string; index: string }> = {
   Missions: { scope: "ORCHESTRATION / EXECUTION LOG", index: "03" },
   Vision: { scope: "VISUAL ANALYSIS / SHARED FRAME", index: "05" },
   Memory: { scope: "MEMORY VAULT / CONSENT-GATED", index: "06" },
+  "Offline Intelligence": { scope: "LOCAL AI / MODEL MANAGEMENT", index: "10" },
   "Task Manager": { scope: "PRODUCTIVITY / TASK LEDGER", index: "07" },
+  Files: { scope: "DESKTOP / APPROVED FILES", index: "13" },
+  Applications: { scope: "DESKTOP / APPROVED APPLICATIONS", index: "12" },
   "System Dashboard": { scope: "SYSTEM / LIVE TELEMETRY", index: "08" },
+  "System Permissions": { scope: "SYSTEM / CONTROLLED ACCESS", index: "11" },
   Settings: { scope: "SYSTEM / LOCAL CONFIGURATION", index: "09" }
 };
 
@@ -241,7 +407,9 @@ const navigationIconPaths: Record<string, string> = {
   vision: "M2.5 12s3.4-6.2 9.5-6.2 9.5 6.2 9.5 6.2-3.4 6.2-9.5 6.2S2.5 12 2.5 12Zm6.5 0a3 3 0 1 0 6 0 3 3 0 0 0-6 0Z",
   memory: "M5 3.5h11l3 3v14H5zM16 3.5v4h3M8.5 12h7M8.5 15.5h7",
   tasks: "M5 5h15M5 12h15M5 19h15M2.5 5h.01M2.5 12h.01M2.5 19h.01",
+  files: "M5 3h10l4 4v14H5zM15 3v5h4M8 12h8M8 16h6",
   dashboard: "M3 13h18M5 13V6h14v7M8 17h8M10 17v3M14 17v3",
+  offline: "M12 3v3m0 12v3M3 12h3m12 0h3M5.64 5.64l2.12 2.12m8.48 8.48 2.12 2.12m0-12.72-2.12 2.12m-8.48 8.48-2.12 2.12M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z",
   settings: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M8 16v4"
 };
 
@@ -253,6 +421,25 @@ const suggestions = [
   { title: "Find a quick answer", prompt: "Give me a concise answer to: ", icon: "✳" },
   { title: "Plan my day", prompt: "Help me plan my day.", icon: "◷" }
 ];
+const modeSuggestions: Record<JarvisMode, Array<{ title: string; prompt: string; icon: string }>> = {
+  conversation: [
+    { title: "Ask a follow-up", prompt: "Can you explain that another way?", icon: "↗" },
+    { title: "Summarize a topic", prompt: "Give me a concise summary of ", icon: "≡" }
+  ],
+  analysis: [
+    { title: "Compare approaches", prompt: "Compare these approaches: ", icon: "⇄" },
+    { title: "Explain step by step", prompt: "Explain this step by step: ", icon: "01" }
+  ],
+  idle: suggestions,
+  creative: [
+    { title: "Brainstorm ideas", prompt: "Brainstorm ideas for ", icon: "✳" },
+    { title: "Draft a concept", prompt: "Help me draft a concept for ", icon: "↗" }
+  ],
+  execution: [
+    { title: "Check active task", prompt: "What is the status of my active task?", icon: "◷" },
+    { title: "Plan next steps", prompt: "Help me plan the next steps for ", icon: "01" }
+  ]
+};
 
 function serviceLabel(value: StatusPayload[keyof StatusPayload] | undefined) {
   if (typeof value === "string") return value;
@@ -321,6 +508,7 @@ function App() {
   const [personalAccess, setPersonalAccess] = useState<"loading" | "setup" | "locked" | "unlocked">("loading");
   const [statusMessage, setStatusMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [requestMode, setRequestMode] = useState<JarvisMode>("conversation");
   const [errorMessage, setErrorMessage] = useState("");
   const [actionError, setActionError] = useState("");
   const [taskControlBusy, setTaskControlBusy] = useState(false);
@@ -329,7 +517,12 @@ function App() {
   const [micState, setMicState] = useState<MicrophoneStatus>(() =>
     navigator.mediaDevices ? "permission-needed" : "unavailable"
   );
+  const [cameraStatus, setCameraStatus] = useState<CameraStatus>("off");
   const [voiceActivationRequested, setVoiceActivationRequested] = useState(false);
+  const [voiceState, setVoiceState] = useState<VoiceState>("INITIALIZING");
+  const [localWakeActive, setLocalWakeActive] = useState(false);
+  const [localWakeStatus, setLocalWakeStatus] = useState("off");
+  const [pageVisible, setPageVisible] = useState(!document.hidden);
   const [voiceSettings, setVoiceSettings] = useState(() => loadVoiceSettings(VOICE_SETTINGS_KEY));
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [microphoneDevices, setMicrophoneDevices] = useState<MediaDeviceInfo[]>([]);
@@ -337,13 +530,17 @@ function App() {
   const [apiSaved, setApiSaved] = useState(false);
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [preferences, setPreferences] = useState<PersonalPreferences | null>(null);
+  const [clockPreferences, setClockPreferences] = useState<ClockPreferences>(loadGuestClockPreferences);
+  const [clockSaveStatus, setClockSaveStatus] = useState("");
+  const [interfacePreferences, setInterfacePreferences] = useState<JarvisInterfacePreferences>(loadGuestInterfacePreferences);
+  const [interfaceSaveStatus, setInterfaceSaveStatus] = useState("");
+  const clockSaveRevisionRef = useRef(0);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const recognizerRef = useRef<SpeechRecognizer | null>(null);
-  const wakeRecognizerRef = useRef<SpeechRecognizer | null>(null);
   const localWakeDetectorRef = useRef<{ stop: () => void } | null>(null);
-  const wakeListeningRef = useRef(false);
-  const wakeRestartTimerRef = useRef<number | null>(null);
   const listeningTimeoutRef = useRef<number | null>(null);
+  const localRecorderRef = useRef<{ recorder: MediaRecorder; cancelled: boolean } | null>(null);
+  const microphoneIntentRef = useRef(0);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const recognitionReceivedTextRef = useRef(false);
   const recognitionHadErrorRef = useRef(false);
@@ -355,12 +552,15 @@ function App() {
   const voiceReplyTaskIdsRef = useRef(new Set<string>());
   const failedTaskIdsRef = useRef(new Set<string>());
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
+  const hasActiveAgentTask = agentTasks.some((task) => isActiveTask(task.status));
   const [selectedTask, setSelectedTask] = useState<AgentTask | null>(null);
   const [sessionId, setSessionId] = useState(getSessionId);
   const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(() => {
     const stored = localStorage.getItem(PROVIDER_KEY);
     return stored === "openrouter" || stored === "auto" ? stored : "ollama";
   });
+  const [selectedModel, setSelectedModel] = useState(() => localStorage.getItem(`jarvis.ai.selected-model.${getSessionId()}`) ?? "");
+  const [availableLocalModels, setAvailableLocalModels] = useState<LocalModelItem[]>([]);
   const [interactionId, setInteractionId] = useState<string | null>(() => {
     const storedSessionId = localStorage.getItem(SESSION_KEY);
     if (!storedSessionId) return null;
@@ -370,6 +570,105 @@ function App() {
   });
 
   const apiUrl = useCallback((path: string) => `${apiBase.replace(/\/+$/, "")}${path}`, [apiBase]);
+  useEffect(() => {
+    if (account && preferences) {
+      setClockPreferences(normalizeClockPreferences(preferences.layoutConfiguration.worldClock));
+    } else if (!account) {
+      setClockPreferences(loadGuestClockPreferences());
+    }
+  }, [account?.id, preferences?.layoutConfiguration]);
+  useEffect(() => {
+    if (account && preferences) {
+      setInterfacePreferences(normalizeInterfacePreferences(preferences.layoutConfiguration.jarvisInterface));
+      setInterfaceSaveStatus("");
+    } else if (!account) {
+      setInterfacePreferences(loadGuestInterfacePreferences());
+      setInterfaceSaveStatus("");
+    }
+  }, [account?.id, preferences?.layoutConfiguration]);
+  const updateInterfacePreferences = (update: Partial<JarvisInterfacePreferences>) => {
+    const next = normalizeInterfacePreferences({ ...interfacePreferences, ...update });
+    setInterfacePreferences(next);
+    if (account) {
+      setInterfaceSaveStatus("Unsaved appearance changes.");
+      return;
+    }
+    try {
+      localStorage.setItem(INTERFACE_SETTINGS_KEY, JSON.stringify(next));
+      setInterfaceSaveStatus("Saved on this device.");
+    } catch (error) {
+      setInterfaceSaveStatus(error instanceof Error ? error.message : "Appearance preferences could not be saved.");
+    }
+  };
+  const saveInterfacePreferences = async () => {
+    if (!account) {
+      try {
+        localStorage.setItem(INTERFACE_SETTINGS_KEY, JSON.stringify(interfacePreferences));
+        setInterfaceSaveStatus("Saved on this device.");
+      } catch (error) {
+        setInterfaceSaveStatus(error instanceof Error ? error.message : "Appearance preferences could not be saved.");
+      }
+      return;
+    }
+    if (!preferences) {
+      setInterfaceSaveStatus("Account preferences are still loading; try again.");
+      return;
+    }
+    const updated = {
+      ...preferences,
+      layoutConfiguration: { ...preferences.layoutConfiguration, jarvisInterface: interfacePreferences }
+    };
+    setInterfaceSaveStatus("Saving appearance preferences…");
+    try {
+      const response = await fetch(apiUrl("/api/auth/preferences"), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updated)
+      });
+      const payload = await response.json() as { preferences?: PersonalPreferences; error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `Appearance preferences returned ${response.status}.`);
+      setPreferences(payload.preferences ?? updated);
+      setInterfaceSaveStatus("Appearance preferences saved to your account.");
+    } catch (error) {
+      setInterfaceSaveStatus(error instanceof Error ? error.message : "Appearance preferences could not be saved.");
+    }
+  };
+  const updateClockPreferences = (next: ClockPreferences) => {
+    const normalized = normalizeClockPreferences(next);
+    setClockPreferences(normalized);
+    if (!account) {
+      try {
+        localStorage.setItem(CLOCK_SETTINGS_KEY, JSON.stringify(normalized));
+        setClockSaveStatus("Saved on this device.");
+      } catch {
+        setClockSaveStatus("Could not save clock preferences in this browser.");
+      }
+      return;
+    }
+    if (!preferences) {
+      setClockSaveStatus("Account preferences are still loading; try saving again.");
+      return;
+    }
+    const revision = ++clockSaveRevisionRef.current;
+    const updated = {
+      ...preferences,
+      layoutConfiguration: { ...preferences.layoutConfiguration, worldClock: normalized }
+    };
+    setPreferences(updated);
+    setClockSaveStatus("Saving to your account…");
+    void fetch(apiUrl("/api/auth/preferences"), {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updated)
+    }).then(async (response) => {
+      const payload = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `Account preferences returned ${response.status}.`);
+      if (revision === clockSaveRevisionRef.current) setClockSaveStatus("Saved to your account.");
+    }).catch((error: unknown) => {
+      if (revision === clockSaveRevisionRef.current) setClockSaveStatus(error instanceof Error ? error.message : "Could not save account clock preferences.");
+    });
+  };
   const changeProvider = (provider: AIProviderId) => {
     if (provider === selectedProvider) return;
     localStorage.setItem(PROVIDER_KEY, provider);
@@ -380,6 +679,13 @@ function App() {
     setInteractionId(null);
     setErrorMessage("");
   };
+  const changeModel = (model: string) => {
+    localStorage.setItem(`jarvis.ai.selected-model.${sessionId}`, model);
+    setSelectedModel(model);
+  };
+  useEffect(() => {
+    setSelectedModel(localStorage.getItem(`jarvis.ai.selected-model.${sessionId}`) ?? "");
+  }, [sessionId]);
 
   const refreshStatus = useCallback(async () => {
     const controller = new AbortController();
@@ -470,6 +776,27 @@ function App() {
   }, [refreshStatus, agentIsRunning]);
 
   useEffect(() => {
+    if (backendOnline !== true || personalAccess !== "unlocked") return;
+    let active = true;
+    const refreshModels = async () => {
+      try {
+        const response = await fetch(apiUrl("/api/ollama/models"), { credentials: "include", cache: "no-store" });
+        if (!response.ok) return;
+        const payload = await response.json() as { models?: LocalModelItem[] };
+        if (active && Array.isArray(payload.models)) setAvailableLocalModels(payload.models);
+      } catch {
+        if (active) setAvailableLocalModels([]);
+      }
+    };
+    void refreshModels();
+    const timer = window.setInterval(() => void refreshModels(), 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [apiUrl, backendOnline, personalAccess]);
+
+  useEffect(() => {
     if (personalAccess === "unlocked") {
       void refreshStatus();
     }
@@ -525,6 +852,18 @@ function App() {
   }, [voiceSettings]);
 
   useEffect(() => {
+    void window.jarvisDesktop?.setMicrophoneStatus(micState).catch(() => undefined);
+  }, [micState]);
+
+  useEffect(() => {
+    void window.jarvisDesktop?.setCameraStatus(cameraStatus).catch(() => undefined);
+  }, [cameraStatus]);
+
+  useEffect(() => {
+    void window.jarvisDesktop?.setWakeStatus(localWakeStatus).catch(() => undefined);
+  }, [localWakeStatus]);
+
+  useEffect(() => {
     let active = true;
     let permissionStatus: PermissionStatus | undefined;
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -540,7 +879,6 @@ function App() {
           setMicState(microphoneStatusFromPermission(permission.state));
           if (permission.state === "denied") {
             setVoiceActivationRequested(false);
-            stopWakeListening();
             stopLocalWakeListening();
           }
         };
@@ -568,47 +906,88 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const configuredEngine = status?.voice?.wakeEngine ?? (import.meta.env.VITE_VOICE_WAKE_ENGINE || "browser");
-    stopWakeListening();
+    const configuredEngine = import.meta.env.VITE_VOICE_WAKE_ENGINE ?? status?.voice?.wakeEngine ?? "browser";
+    const websocketUrl = import.meta.env.VITE_VOICE_LOCAL_WAKE_URL as string | undefined;
+    const whisperUrl = import.meta.env.VITE_VOICE_WHISPER_URL as string | undefined;
+    const voicePageVisible = Boolean(window.jarvisDesktop?.isDesktop) || pageVisible;
+    const shouldListen = voiceActivationRequested &&
+      voiceSettings.enabled &&
+      voiceSettings.wakeWordEnabled &&
+      voicePageVisible &&
+      !busy &&
+      !isListening &&
+      !isStartingVoice &&
+      !isSpeaking &&
+      !hasActiveAgentTask;
+    let cancelled = false;
     stopLocalWakeListening();
-    if (voiceActivationRequested && voiceSettings.enabled && voiceSettings.wakeWordEnabled && !document.hidden) {
-      if (configuredEngine === "local") {
-        const websocketUrl = import.meta.env.VITE_VOICE_LOCAL_WAKE_URL as string | undefined;
-        if (websocketUrl) {
-          void import("./voice/localWake")
-            .then(({ startLocalWakeDetector }) => startLocalWakeDetector(websocketUrl, voiceSettings.microphoneDeviceId, () => {
-              stopLocalWakeListening();
-              playActivationSound();
-              void startListening();
-            }, (error) => {
-              if (error.message.startsWith("Microphone disconnected")) setMicState("unavailable");
-              setVoiceActivationRequested(false);
-              setErrorMessage(error.message);
-            }))
-            .then((detector) => { localWakeDetectorRef.current = detector; })
-            .catch((error) => {
-              setMicState(microphoneStatusFromError(error));
-              setVoiceActivationRequested(false);
-              setErrorMessage(error instanceof Error ? error.message : "Local wake-word detector could not start.");
-            });
-        } else {
-          setErrorMessage("Local wake-word URL is not configured.");
-        }
-      } else if (configuredEngine === "browser") {
-        startWakeListening();
-      }
+    if (shouldListen && configuredEngine === "local" &&
+        websocketUrl && isLoopbackServiceUrl(websocketUrl, ["ws:", "wss:"]) &&
+        whisperUrl && isLoopbackServiceUrl(whisperUrl, ["http:", "https:"])) {
+      setLocalWakeStatus("starting");
+      void import("./voice/localWake")
+        .then(async ({ startLocalWakeDetector, localVoiceHealthUrl }) => {
+          const healthResponse = await fetch(localVoiceHealthUrl(websocketUrl), { signal: AbortSignal.timeout(3000) });
+          if (!healthResponse.ok) throw new Error(`Local voice service health check returned ${healthResponse.status}.`);
+          const health = await healthResponse.json() as { wakeReady?: boolean; transcriptionReady?: boolean };
+          if (!health.wakeReady) throw new Error("Local openWakeWord model is unavailable.");
+          if (!health.transcriptionReady) throw new Error("Local speech recognition model is unavailable.");
+          const detector = await startLocalWakeDetector(websocketUrl, voiceSettings.microphoneDeviceId, () => {
+            if (cancelled) return;
+            setVoiceState((current) => transitionVoiceState(current, "wake-detected"));
+            stopLocalWakeListening();
+            setLocalWakeStatus("capturing command");
+            playActivationSound();
+            void startListening();
+          }, (error) => {
+            if (cancelled) return;
+            setVoiceState((current) => transitionVoiceState(current, "error"));
+            if (error.message.startsWith("Microphone disconnected")) setMicState("unavailable");
+            setLocalWakeStatus("unavailable");
+            setVoiceActivationRequested(false);
+            setErrorMessage(error.message);
+          }, voiceSettings.wakeSensitivity);
+          if (cancelled) {
+            detector.stop();
+            return;
+          }
+          localWakeDetectorRef.current = detector;
+          setVoiceState((current) => transitionVoiceState(current, "wake-listening"));
+          setLocalWakeActive(true);
+          setLocalWakeStatus("openWakeWord active · faster-whisper ready");
+        })
+        .catch((error) => {
+          if (cancelled) return;
+          setVoiceState((current) => transitionVoiceState(current, "error"));
+          setLocalWakeActive(false);
+          setLocalWakeStatus("unavailable");
+          setVoiceActivationRequested(false);
+          setErrorMessage(error instanceof Error ? error.message : "Local wake-word detector could not start.");
+        });
+    } else {
+      setLocalWakeActive(false);
+      setLocalWakeStatus(!voiceActivationRequested || !voiceSettings.enabled || !voiceSettings.wakeWordEnabled
+        ? "off"
+        : !voicePageVisible
+          ? "paused while browser tab is hidden"
+          : configuredEngine !== "local" ||
+            !websocketUrl || !isLoopbackServiceUrl(websocketUrl, ["ws:", "wss:"]) ||
+            !whisperUrl || !isLoopbackServiceUrl(whisperUrl, ["http:", "https:"])
+            ? "local wake service not configured"
+            : isListening || isStartingVoice
+              ? "capturing command"
+              : isSpeaking || busy || hasActiveAgentTask
+                ? "paused while JARVIS is active"
+                : "starting");
     }
-    const handleVisibility = () => {
-      if (document.hidden) stopWakeListening();
-      else if (voiceActivationRequested && voiceSettings.enabled && voiceSettings.wakeWordEnabled && configuredEngine === "browser") startWakeListening();
-    };
+    const handleVisibility = () => setPageVisible(!document.hidden);
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", handleVisibility);
-      stopWakeListening();
       stopLocalWakeListening();
     };
-  }, [voiceActivationRequested, voiceSettings.enabled, voiceSettings.wakeWordEnabled, voiceSettings.language, voiceSettings.wakeWord.phrase, voiceSettings.microphoneDeviceId, status?.voice?.wakeEngine]);
+  }, [voiceActivationRequested, voiceSettings.enabled, voiceSettings.wakeWordEnabled, voiceSettings.microphoneDeviceId, voiceSettings.wakeSensitivity, pageVisible, busy, isListening, isStartingVoice, isSpeaking, hasActiveAgentTask, status?.voice?.wakeEngine]);
 
   useEffect(() => {
     const synthesis = Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined;
@@ -622,27 +1001,39 @@ function App() {
   useEffect(() => () => {
     recognizerRef.current?.stop();
     if (listeningTimeoutRef.current !== null) window.clearTimeout(listeningTimeoutRef.current);
-    if (wakeRestartTimerRef.current !== null) window.clearTimeout(wakeRestartTimerRef.current);
     utteranceRef.current = null;
     (Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined)?.cancel();
   }, []);
 
-  const addMessage = (role: Message["role"], content: string, taskId?: string) => {
-    setMessages((current) => [...current, { id: crypto.randomUUID(), role, content, at: new Date().toISOString(), ...(taskId ? { taskId } : {}) }]);
+  const addMessage = (role: Message["role"], content: string, taskId?: string, model?: string, provider?: string) => {
+    setMessages((current) => [...current, {
+      id: crypto.randomUUID(),
+      role,
+      content,
+      at: new Date().toISOString(),
+      ...(taskId ? { taskId } : {}),
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {})
+    }]);
   };
 
-  const requestMicrophonePermission = async () => {
+  const requestMicrophonePermission = async (): Promise<boolean> => {
     if (!navigator.mediaDevices?.getUserMedia) {
       setMicState("unavailable");
       setErrorMessage("Microphone access is unavailable in this browser or page context.");
-      return;
+      return false;
     }
+    const intent = microphoneIntentRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: voiceSettings.microphoneDeviceId
           ? { deviceId: { exact: voiceSettings.microphoneDeviceId } }
           : true
       });
+      if (intent !== microphoneIntentRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
       stream.getTracks().forEach((track) => track.stop());
       setMicState("granted");
       setVoiceActivationRequested(true);
@@ -650,6 +1041,7 @@ function App() {
       void navigator.mediaDevices.enumerateDevices()
         .then((devices) => setMicrophoneDevices(devices.filter((device) => device.kind === "audioinput")))
         .catch(() => undefined);
+      return true;
     } catch (error) {
       const nextState = microphoneStatusFromError(error);
       setMicState(nextState);
@@ -658,6 +1050,7 @@ function App() {
         : nextState === "unavailable"
           ? "No microphone is available. Connect a microphone, then retry."
           : error instanceof Error ? error.message : "Microphone permission could not be checked.");
+      return false;
     }
   };
 
@@ -665,7 +1058,7 @@ function App() {
     const text = content.trim();
     if (!text || busy || messageSubmissionInFlightRef.current) return;
     messageSubmissionInFlightRef.current = true;
-    const requestKey = `${sessionId}:${selectedProvider}:${text.replace(/\s+/g, " ").toLowerCase()}`;
+    const requestKey = `${sessionId}:${selectedProvider}:${selectedModel}:${text.replace(/\s+/g, " ").toLowerCase()}`;
     const requestId = pendingRequestRef.current?.key === requestKey
       ? pendingRequestRef.current.id
       : crypto.randomUUID();
@@ -673,10 +1066,12 @@ function App() {
     setErrorMessage("");
     setDraft("");
     addMessage("user", text);
+    setRequestMode(classifyRequestMode(text));
     setBusy(true);
+    setVoiceState((current) => transitionVoiceState(current, "process"));
     setOrbState("thinking");
     try {
-      const agentRequestPattern = /\b(search|research|create|calculate|reminder|task|report|pdf|document|file|weather|screen|desktop|memory|web)\b/i;
+      const agentRequestPattern = /\b(search|research|create|calculate|reminder|task|report|pdf|document|file|weather|screen|desktop|memory|web|open|launch|start|close|find)\b/i;
       if (!agentRequestPattern.test(text)) {
         const controller = new AbortController();
         streamControllerRef.current = controller;
@@ -687,6 +1082,7 @@ function App() {
             sessionId,
             message: text,
             provider: selectedProvider,
+            ...(selectedProvider !== "openrouter" && selectedModel ? { model: selectedModel } : {}),
             ...(selectedProvider === "openrouter" && interactionId ? { previousInteractionId: interactionId } : {}),
             conversationHistory: messages.slice(-12).map(({ role, content }) => ({ role, content: content.slice(-1000) }))
           }),
@@ -700,7 +1096,14 @@ function App() {
         await readChatEventStream(response.body, (chunk) => {
           finalReply += chunk;
           setMessages((current) => current.map((message) => message.id === assistantId ? { ...message, content: finalReply } : message));
-        }, controller.signal);
+        }, controller.signal, (event) => {
+          setMessages((current) => current.map((message) => message.id === assistantId ? {
+            ...message,
+            provider: event.provider,
+            model: event.model,
+            modelReason: event.modelRouting?.reason
+          } : message));
+        });
         if (pendingRequestRef.current?.key === requestKey) pendingRequestRef.current = null;
         streamControllerRef.current = null;
         setOrbState("idle");
@@ -714,6 +1117,7 @@ function App() {
           sessionId,
           message: text,
           provider: selectedProvider,
+          ...(selectedProvider !== "openrouter" && selectedModel ? { model: selectedModel } : {}),
           requestId,
           ...(selectedProvider === "openrouter" && interactionId ? { previousInteractionId: interactionId } : {}),
           conversationHistory: messages.slice(-12).map(({ role, content }) => ({ role, content: content.slice(-1000) }))
@@ -746,6 +1150,7 @@ function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Assistant request could not be completed.";
       setErrorMessage(message);
+      setVoiceState((current) => transitionVoiceState(current, "error"));
       setOrbState("error");
       window.setTimeout(() => setOrbState((current) => current === "error" ? "idle" : current), 3500);
     } finally {
@@ -756,20 +1161,35 @@ function App() {
 
   const startListening = async () => {
     if (!voiceSettings.enabled || busy || isListening || recognitionStartingRef.current) return;
+    setVoiceState((current) => transitionVoiceState(current, "recognize"));
+    const microphoneIntent = microphoneIntentRef.current;
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      const whisperUrl = (import.meta.env.VITE_VOICE_WHISPER_URL as string | undefined)?.replace(/\/+$/, "");
-      if (whisperUrl && typeof MediaRecorder !== "undefined") {
+    const configuredEngine = import.meta.env.VITE_VOICE_WAKE_ENGINE ?? status?.voice?.wakeEngine ?? "browser";
+    const whisperUrl = (import.meta.env.VITE_VOICE_WHISPER_URL as string | undefined)?.replace(/\/+$/, "");
+    const localWhisperMode = configuredEngine === "local";
+    if (localWhisperMode && (!whisperUrl || !isLoopbackServiceUrl(whisperUrl, ["http:", "https:"]))) {
+      setErrorMessage("Local voice mode requires a Whisper service URL on this device. No audio was sent.");
+      return;
+    }
+    if (localWhisperMode || !SpeechRecognition) {
+      if (whisperUrl && isLoopbackServiceUrl(whisperUrl, ["http:", "https:"]) && typeof MediaRecorder !== "undefined") {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: voiceSettings.microphoneDeviceId ? { deviceId: { exact: voiceSettings.microphoneDeviceId } } : true
           });
+          if (microphoneIntent !== microphoneIntentRef.current || !voiceSettings.enabled) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+          }
           const chunks: Blob[] = [];
           const recorder = new MediaRecorder(stream);
+          const capture = { recorder, cancelled: false };
+          localRecorderRef.current = capture;
           let captureFailed = false;
           for (const track of stream.getTracks()) {
             track.addEventListener("ended", () => {
               captureFailed = true;
+              capture.cancelled = true;
               setMicState("unavailable");
               setErrorMessage("Microphone disconnected while voice input was active.");
               setIsListening(false);
@@ -781,9 +1201,14 @@ function App() {
             if (event.data.size > 0) chunks.push(event.data);
           };
           recorder.onstop = async () => {
+            if (localRecorderRef.current === capture) localRecorderRef.current = null;
+            if (listeningTimeoutRef.current !== null) {
+              window.clearTimeout(listeningTimeoutRef.current);
+              listeningTimeoutRef.current = null;
+            }
             stream.getTracks().forEach((track) => track.stop());
             setIsListening(false);
-            if (captureFailed) return;
+            if (captureFailed || capture.cancelled) return;
             try {
               const form = new FormData();
               form.append("file", new Blob(chunks, { type: recorder.mimeType || "audio/webm" }), "voice.webm");
@@ -805,7 +1230,7 @@ function App() {
           setMicState("granted");
           setOrbState("listening");
           recorder.start();
-          window.setTimeout(() => {
+          listeningTimeoutRef.current = window.setTimeout(() => {
             if (recorder.state !== "inactive") recorder.stop();
           }, voiceSettings.listeningTimeoutMs);
           return;
@@ -815,6 +1240,10 @@ function App() {
           setOrbState("error");
           return;
         }
+      }
+      if (localWhisperMode) {
+        setErrorMessage("Local speech recording is unavailable in this browser. No audio was sent.");
+        return;
       }
       await requestMicrophonePermission();
       setErrorMessage("Speech recognition is not supported in this browser. You can still type a message.");
@@ -841,6 +1270,10 @@ function App() {
           autoGainControl: true
         }
       });
+      if (microphoneIntent !== microphoneIntentRef.current || !voiceSettings.enabled) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       stream.getTracks().forEach((track) => track.stop());
       navigator.mediaDevices.enumerateDevices()
         .then((devices) => setMicrophoneDevices(devices.filter((device) => device.kind === "audioinput")))
@@ -916,6 +1349,7 @@ function App() {
             ? "Microphone permission was denied. Allow microphone access in your browser, or type a message."
             : "Could not start voice input. Check microphone permissions or type a message.";
       setErrorMessage(message);
+      setVoiceState((current) => transitionVoiceState(current, "error"));
       setOrbState("error");
       window.setTimeout(() => setOrbState((current) => current === "error" ? "idle" : current), 3500);
     } finally {
@@ -931,23 +1365,18 @@ function App() {
     }
     recognitionHadErrorRef.current = true;
     recognizerRef.current?.stop();
+    if (localRecorderRef.current) {
+      localRecorderRef.current.cancelled = true;
+      if (localRecorderRef.current.recorder.state !== "inactive") localRecorderRef.current.recorder.stop();
+    }
     setIsListening(false);
     setOrbState("idle");
-  };
-
-  const stopWakeListening = () => {
-    wakeListeningRef.current = false;
-    if (wakeRestartTimerRef.current !== null) {
-      window.clearTimeout(wakeRestartTimerRef.current);
-      wakeRestartTimerRef.current = null;
-    }
-    wakeRecognizerRef.current?.abort?.();
-    wakeRecognizerRef.current?.stop();
   };
 
   const stopLocalWakeListening = () => {
     localWakeDetectorRef.current?.stop();
     localWakeDetectorRef.current = null;
+    setLocalWakeActive(false);
   };
 
   const playActivationSound = () => {
@@ -971,46 +1400,10 @@ function App() {
     }
   };
 
-  const startWakeListening = () => {
-    if (!voiceSettings.enabled || !voiceSettings.wakeWordEnabled || wakeListeningRef.current) return;
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) return;
-    wakeListeningRef.current = true;
-    const recognizer = new SpeechRecognition();
-    recognizer.lang = voiceSettings.language;
-    recognizer.continuous = true;
-    recognizer.interimResults = true;
-    recognizer.onresult = (event) => {
-      const texts: string[] = [];
-      for (let index = 0; index < event.results.length; index += 1) {
-        const result = event.results[index]?.[0];
-        if (result?.transcript) texts.push(result.transcript);
-      }
-      const transcript = texts.join(" ").toLowerCase().replace(/[^\w\s]/g, " ");
-      const phrase = voiceSettings.wakeWord.phrase.toLowerCase().replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
-      if (!phrase || !transcript.includes(phrase)) return;
-      stopWakeListening();
-      playActivationSound();
-      void startListening();
-    };
-    recognizer.onerror = () => {
-      wakeListeningRef.current = false;
-    };
-    recognizer.onend = () => {
-      wakeListeningRef.current = false;
-      if (!voiceSettings.enabled || !voiceSettings.wakeWordEnabled || document.hidden) return;
-      wakeRestartTimerRef.current = window.setTimeout(() => startWakeListening(), 500);
-    };
-    wakeRecognizerRef.current = recognizer;
-    try {
-      recognizer.start();
-    } catch {
-      wakeListeningRef.current = false;
-    }
-  };
 
   const speakMessage = (content: string) => {
     if (!voiceSettings.enabled) return;
+    setVoiceState((current) => transitionVoiceState(current, "speak"));
     setErrorMessage("");
     const synthesis = Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined;
     if (!synthesis || typeof SpeechSynthesisUtterance === "undefined") {
@@ -1036,7 +1429,8 @@ function App() {
       utteranceRef.current = null;
       setIsSpeaking(false);
       setOrbState((current) => current === "speaking" ? "idle" : current);
-      if (voiceSettings.continuousConversation && !document.hidden) {
+      setVoiceState((current) => transitionVoiceState(current, "follow-up"));
+      if (voiceSettings.continuousConversation && (window.jarvisDesktop?.isDesktop || !document.hidden)) {
         window.setTimeout(() => void startListening(), 250);
       }
     };
@@ -1074,7 +1468,7 @@ function App() {
     for (const task of agentTasks) {
       if ((task.status === "completed" || task.status === "failed") && task.finalResponse && !completedTaskIdsRef.current.has(task.id)) {
         completedTaskIdsRef.current.add(task.id);
-        addMessage("assistant", task.finalResponse, task.id);
+        addMessage("assistant", task.finalResponse, task.id, task.model, task.provider);
         if (task.interactionId) {
           const taskProvider = task.provider ?? "openrouter";
           localStorage.setItem(`${INTERACTION_PREFIX}.${sessionId}.${taskProvider}`, task.interactionId);
@@ -1094,8 +1488,79 @@ function App() {
   }, [agentTasks, selectedTask, sessionId, selectedProvider]);
 
   const updateVoiceSettings = (update: Partial<VoiceSettings>) => {
+    if (update.enabled === false || update.wakeWordEnabled === false) {
+      microphoneIntentRef.current += 1;
+      setVoiceActivationRequested(false);
+      stopLocalWakeListening();
+    }
+    if (update.enabled === false) {
+      stopListening();
+      stopSpeaking();
+    }
     setVoiceSettings((current) => ({ ...current, ...update }));
   };
+
+  const enableLocalWake = async () => {
+    const configuredEngine = import.meta.env.VITE_VOICE_WAKE_ENGINE ?? status?.voice?.wakeEngine ?? "browser";
+    const websocketUrl = import.meta.env.VITE_VOICE_LOCAL_WAKE_URL as string | undefined;
+    const whisperUrl = import.meta.env.VITE_VOICE_WHISPER_URL as string | undefined;
+    if (configuredEngine !== "local" || !websocketUrl || !isLoopbackServiceUrl(websocketUrl, ["ws:", "wss:"]) ||
+        !whisperUrl || !isLoopbackServiceUrl(whisperUrl, ["http:", "https:"])) {
+      setLocalWakeStatus("local wake service not configured");
+      setErrorMessage("Hands-free local voice requires loopback openWakeWord and transcription service URLs. Browser-based continuous wake is disabled.");
+      return;
+    }
+    try {
+      const { localVoiceHealthUrl } = await import("./voice/localWake");
+      const response = await fetch(localVoiceHealthUrl(websocketUrl), { signal: AbortSignal.timeout(3000) });
+      if (!response.ok) throw new Error(`Local voice service health check returned ${response.status}.`);
+      const health = await response.json() as { wakeReady?: boolean; transcriptionReady?: boolean };
+      if (!health.wakeReady) throw new Error("Local openWakeWord model is unavailable.");
+      if (!health.transcriptionReady) throw new Error("Local speech recognition model is unavailable.");
+      setVoiceSettings((current) => ({ ...current, enabled: true, wakeWordEnabled: true }));
+      setLocalWakeStatus("requesting microphone permission");
+      if (!(await requestMicrophonePermission())) setLocalWakeStatus("microphone unavailable");
+    } catch (error) {
+      setLocalWakeStatus("unavailable");
+      setErrorMessage(error instanceof Error ? error.message : "The local voice service could not be verified.");
+    }
+  };
+
+  const emergencyPrivacyShutdown = () => {
+    microphoneIntentRef.current += 1;
+    setVoiceActivationRequested(false);
+    setVoiceSettings((current) => ({ ...current, enabled: false, wakeWordEnabled: false, continuousConversation: false }));
+    stopLocalWakeListening();
+    stopListening();
+    stopSpeaking();
+    setLocalWakeStatus("off");
+    setVoiceState((current) => transitionVoiceState(current, "sleep"));
+  };
+
+  useEffect(() => {
+    const desktop = window.jarvisDesktop;
+    const unsubscribeStart = desktop?.onDesktopEvent("desktop:start-listening", () => void startListening());
+    const unsubscribePause = desktop?.onDesktopEvent("desktop:pause-listening", () => {
+      stopListening();
+      updateVoiceSettings({ wakeWordEnabled: false });
+    });
+    const unsubscribeResume = desktop?.onDesktopEvent("desktop:resume-listening", () => void enableLocalWake());
+    const unsubscribeEnableMic = desktop?.onDesktopEvent("desktop:enable-microphone", () => {
+      updateVoiceSettings({ enabled: true });
+      void requestMicrophonePermission();
+    });
+    const unsubscribeDisableMic = desktop?.onDesktopEvent("desktop:disable-microphone", emergencyPrivacyShutdown);
+    const unsubscribeShowStatus = desktop?.onDesktopEvent("desktop:show-status", () =>
+      setActiveNav("System Permissions"));
+    return () => {
+      unsubscribeStart?.();
+      unsubscribePause?.();
+      unsubscribeResume?.();
+      unsubscribeEnableMic?.();
+      unsubscribeDisableMic?.();
+      unsubscribeShowStatus?.();
+    };
+  }, [enableLocalWake, emergencyPrivacyShutdown, requestMicrophonePermission, startListening, stopListening, updateVoiceSettings]);
 
   const saveApiBase = (event: FormEvent) => {
     event.preventDefault();
@@ -1208,6 +1673,15 @@ function App() {
           ? "thinking"
           : orbState === "error" ? "error" : null;
   const currentOrbState = localOrbState ?? reportedState ?? "idle";
+  const jarvisMode = detectJarvisMode({
+    listening: isStartingVoice || isListening,
+    speaking: isSpeaking,
+    busy,
+    requestMode,
+    executing: hasActiveAgentTask,
+    activePage: activeNav
+  });
+  const themeMode = interfacePreferences.adaptiveColors ? jarvisMode : "conversation";
   const currentNavTitle = navigation.find((item) => item.label === activeNav)?.title ?? activeNav;
   const masthead = pageMastheads[activeNav] ?? pageMastheads.Home;
   const openrouterStatus = serviceLabel(status?.openrouter);
@@ -1231,9 +1705,13 @@ function App() {
     backendOnline={backendOnline}
     selectedProvider={selectedProvider}
     changeProvider={changeProvider}
+    selectedModel={selectedModel}
+    availableModels={availableLocalModels}
+    changeModel={changeModel}
     providerStatus={selectedProviderStatus(status, selectedProvider)}
     providerLocked={busy || agentTasks.some((task) => isActiveTask(task.status))}
     voiceEnabled={voiceSettings.enabled}
+    mode={jarvisMode}
   />;
 
   if (personalAccess !== "unlocked") {
@@ -1246,9 +1724,17 @@ function App() {
   }
 
   return (
-    <div className={`app-shell${sidebarCollapsed ? " nav-collapsed" : ""}`}>
-      <div className="ambient ambient-one" />
-      <div className="ambient ambient-two" />
+    <div
+      className={`app-shell${sidebarCollapsed ? " nav-collapsed" : ""}${interfacePreferences.showSidebar ? "" : " sidebar-hidden"}`}
+      data-mode={themeMode}
+      data-state={currentOrbState}
+      data-animation={interfacePreferences.animationIntensity}
+      data-core-style={interfacePreferences.coreStyle}
+      data-layout={interfacePreferences.layout}
+      data-ambient={interfacePreferences.ambientEffects}
+      data-reduced-motion={interfacePreferences.reducedMotion}
+    >
+      {interfacePreferences.ambientEffects && <><div className="ambient ambient-one" /><div className="ambient ambient-two" /></>}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark"><span>J</span><i /></div>
@@ -1279,18 +1765,33 @@ function App() {
             <button
               className="nav-toggle"
               type="button"
-              onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
-              aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
-              aria-expanded={!sidebarCollapsed}
-              title={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+              onClick={() => {
+                if (!interfacePreferences.showSidebar) {
+                  updateInterfacePreferences({ showSidebar: true });
+                  setSidebarCollapsed(false);
+                } else {
+                  setSidebarCollapsed((collapsed) => !collapsed);
+                }
+              }}
+              aria-label={!interfacePreferences.showSidebar || sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+              aria-expanded={interfacePreferences.showSidebar && !sidebarCollapsed}
+              title={!interfacePreferences.showSidebar || sidebarCollapsed ? "Show navigation" : "Collapse navigation"}
             >
               <span /><span /><span />
             </button>
             <div className="breadcrumb"><span>JARVIS X</span><b>/</b><strong>{currentNavTitle}</strong></div>
           </div>
           <div className="topbar-right">
+            <div className={`mode-pill mode-pill-${jarvisMode}`} role="status" aria-live="polite" aria-label={`Operating mode: ${jarvisModeLabel(jarvisMode)}`}><i />{jarvisModeLabel(jarvisMode)}</div>
+            {interfacePreferences.showClock && <GlobalClock preferences={clockPreferences} />}
             <div className={`connection-pill ${backendOnline === true ? "connected" : backendOnline === false ? "disconnected" : ""}`}>
               <i /> {backendOnline === true ? "BACKEND CONNECTED" : backendOnline === false ? "BACKEND OFFLINE" : "CHECKING BACKEND"}
+            </div>
+            <div className={`device-activity-pill ${localWakeActive || isListening || isStartingVoice ? "device-active" : ""}`} role="status" aria-live="polite" title={localWakeStatus}>
+              <i /> MIC {voiceState.replace(/_/g, " ")}
+            </div>
+            <div className={`device-activity-pill ${cameraStatus === "active" ? "device-active" : cameraStatus === "denied" || cameraStatus === "error" || cameraStatus === "in-use" ? "device-unavailable" : ""}`} title={`Camera status: ${cameraStatus}`}>
+              <i /> CAMERA {cameraStatus.toUpperCase()}
             </div>
             {isSpeaking && <button className="stop-speech-control" onClick={stopSpeaking} aria-label="Stop speaking" title="Stop spoken response">■ <span>STOP SPEECH</span></button>}
             <button className="icon-button" title="Lock JARVIS" aria-label="Lock JARVIS" onClick={() => void lockPersonalAccess()}>▣</button>
@@ -1335,8 +1836,43 @@ function App() {
             </article>
           </section>}
 
-          {activeNav === "System Dashboard" ? (
+          {activeNav === "Home" && <section className={`mode-readout ${jarvisMode}`} aria-live="polite">
+            <i aria-hidden="true" />
+            <div><span>LIVE OPERATING MODE</span><strong>{jarvisModeLabel(jarvisMode)}</strong><small>{jarvisModeDescription(jarvisMode)}</small></div>
+            <b>{hasActiveAgentTask ? "AGENT ACTIVE" : busy ? "REQUEST ACTIVE" : backendOnline === true ? "BACKEND CONNECTED" : backendOnline === false ? "BACKEND OFFLINE" : "CHECKING BACKEND"}</b>
+          </section>}
+
+          {activeNav === "Offline Intelligence" ? (
+            <LocalModelManagerPanel
+              apiUrl={apiUrl}
+              metrics={systemMetrics}
+              status={status}
+              selectedProvider={selectedProvider}
+              providerStatus={selectedProviderStatus(status, selectedProvider)}
+              microphone={microphoneLabel}
+              backendOnline={backendOnline}
+            />
+          ) : activeNav === "System Dashboard" ? (
             <SystemDashboardPanel metrics={systemMetrics} />
+          ) : activeNav === "System Permissions" ? (
+            <SystemPermissionsPanel
+              microphone={microphoneLabel}
+              localWakeStatus={localWakeStatus}
+              localWakeActive={localWakeActive}
+              voiceEnabled={voiceSettings.enabled}
+              wakeWordEnabled={voiceSettings.wakeWordEnabled}
+              cameraStatus={cameraStatus}
+              requestMicrophonePermission={requestMicrophonePermission}
+              enableLocalWake={enableLocalWake}
+              updateVoiceSettings={updateVoiceSettings}
+              startListening={startListening}
+              stopListening={stopListening}
+              onCameraStatusChange={setCameraStatus}
+            />
+          ) : activeNav === "Applications" ? (
+            <ApplicationsPanel />
+          ) : activeNav === "Files" ? (
+            <FilesPanel />
           ) : activeNav === "Settings" ? (
             <SettingsPanel
               apiDraft={apiDraft}
@@ -1346,6 +1882,10 @@ function App() {
               apiBase={apiBase}
               voiceSettings={voiceSettings}
               updateVoiceSettings={updateVoiceSettings}
+              enableLocalWake={enableLocalWake}
+              emergencyPrivacyShutdown={emergencyPrivacyShutdown}
+              localWakeActive={localWakeActive}
+              localWakeStatus={localWakeStatus}
               voices={speechVoices}
               microphoneDevices={microphoneDevices}
               speakMessage={speakMessage}
@@ -1358,6 +1898,14 @@ function App() {
               preferences={preferences}
               setPreferences={setPreferences}
               lockPersonalAccess={lockPersonalAccess}
+              clockPreferences={clockPreferences}
+              updateClockPreferences={updateClockPreferences}
+              clockSaveStatus={clockSaveStatus}
+              interfacePreferences={interfacePreferences}
+              updateInterfacePreferences={updateInterfacePreferences}
+              saveInterfacePreferences={saveInterfacePreferences}
+              interfaceSaveStatus={interfaceSaveStatus}
+              onCameraStatusChange={setCameraStatus}
             />
           ) : activeNav === "Memory" ? (
             <MemoryPanel
@@ -1421,10 +1969,10 @@ function App() {
           ) : (
             <div className="dashboard-grid">
               <div className="primary-column">
-                <section className={`core-card ${currentOrbState}`}>
+                <section className={`core-card ${currentOrbState} mode-${jarvisMode}`} aria-label={`JARVIS Core, ${jarvisModeLabel(jarvisMode)}`}>
                   <div className="core-meta">
                     <span><i className="tiny-pulse" /> JARVIS CORE</span>
-                    <span className="mono">CORE / {currentOrbState.toUpperCase()}</span>
+                    <span className="mono core-mode-token">{jarvisModeLabel(jarvisMode)}</span>
                   </div>
                   <div className="orb-zone">
                     <div className="orb-rings ring-outer" />
@@ -1439,17 +1987,26 @@ function App() {
                       <div className="orb-core"><span /></div>
                     </div>
                     <div className="orb-scanline" />
-                    <div className="orb-label label-left"><span>NEURAL</span><b>LINK</b></div>
-                    <div className="orb-label label-right"><span>VOICE</span><b>{isStartingVoice ? "REQUESTING" : isListening ? "LISTENING" : isSpeaking ? "SPEAKING" : "STANDBY"}</b></div>
+                    <div className="orb-label label-left"><span>LAST / SELECTED</span><b>{latestAssistant?.provider?.toUpperCase() ?? selectedProvider.toUpperCase()}</b></div>
+                    <div className="orb-label label-right"><span>MICROPHONE</span><b>{isStartingVoice ? "REQUESTING" : isListening ? "LISTENING" : isSpeaking ? "SPEAKING" : microphoneLabel.toUpperCase()}</b></div>
                     <div className="orb-crosshair crosshair-top" />
                     <div className="orb-crosshair crosshair-bottom" />
                   </div>
                   <div className="core-state">
                     <div className={`state-indicator ${currentOrbState}`}><i /></div>
-                    <div><strong>{stateTitle(currentOrbState)}</strong><span>{stateDescription(currentOrbState)}</span></div>
+                    <div><strong>{jarvisModeLabel(jarvisMode)}</strong><span>{hasActiveAgentTask ? selectedTask?.title ?? status?.currentTask ?? "An agent task is active." : currentOrbState === "error" ? stateDescription(currentOrbState) : busy ? "A request is in progress." : jarvisModeDescription(jarvisMode)}</span></div>
                     <div className="waveform" aria-label={`Core animation reflecting ${currentOrbState}`}>
                       {Array.from({ length: 19 }, (_, index) => <i key={index} style={{ "--bar": index } as CSSProperties & { "--bar": number }} />)}
                     </div>
+                  </div>
+                  <div className="core-actions">
+                    <button className="core-voice-button" type="button" onClick={isListening ? stopListening : () => void startListening()} disabled={!voiceSettings.enabled || isStartingVoice || busy} aria-pressed={isListening}>
+                      <span aria-hidden="true">{isListening ? "■" : "◖"}</span>{isListening ? "Stop listening" : "Start voice"}
+                    </button>
+                    <button className="core-chat-button" type="button" onClick={() => {
+                      setActiveNav("AI Assistant");
+                      window.setTimeout(() => document.getElementById("chat-input")?.focus(), 0);
+                    }}>Open conversation <span aria-hidden="true">↗</span></button>
                   </div>
                 </section>
 
@@ -1615,7 +2172,7 @@ function FormattedText({ text }: { text: string }) {
 }
 
 function ChatPanel({
-  messages, draft, setDraft, sendMessage, busy, isListening, isStartingVoice, startListening, stopListening, speakMessage, errorMessage, endRef, activeNav, setActiveNav, backendOnline, selectedProvider, changeProvider, providerStatus, providerLocked, voiceEnabled
+  messages, draft, setDraft, sendMessage, busy, isListening, isStartingVoice, startListening, stopListening, speakMessage, errorMessage, endRef, activeNav, setActiveNav, backendOnline, selectedProvider, changeProvider, selectedModel, availableModels, changeModel, providerStatus, providerLocked, voiceEnabled, mode
 }: {
   messages: Message[];
   draft: string;
@@ -1634,9 +2191,13 @@ function ChatPanel({
   backendOnline: boolean | null;
   selectedProvider: AIProviderId;
   changeProvider: (provider: AIProviderId) => void;
+  selectedModel: string;
+  availableModels: LocalModelItem[];
+  changeModel: (model: string) => void;
   providerStatus: string;
   providerLocked: boolean;
   voiceEnabled: boolean;
+  mode: JarvisMode;
 }) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -1648,14 +2209,18 @@ function ChatPanel({
     window.setTimeout(() => document.getElementById("chat-input")?.focus(), 0);
   };
   return (
-    <section className={`chat-card ${activeNav === "AI Assistant" ? "chat-focused" : ""}`}>
+    <section className={`chat-card ${activeNav === "AI Assistant" ? "chat-focused" : ""} mode-${mode}`}>
       <div className="section-heading chat-heading">
-        <div><span className="heading-kicker">INTERFACE / 01</span><h2>Conversation</h2></div>
+        <div><span className="heading-kicker">INTERFACE / 01</span><h2>Conversation</h2><small className="chat-mode-label">{jarvisModeLabel(mode)}</small></div>
         <label className="provider-picker"><span>AI PROVIDER</span><select className="provider-select" value={selectedProvider} onChange={(event) => changeProvider(event.target.value as AIProviderId)} disabled={providerLocked} aria-label="AI provider" title={providerLocked ? "The selected provider is pinned until the active task finishes." : "Choose the AI provider for new requests."}>
           <option value="auto">Auto · cost-aware</option>
           <option value="ollama">Ollama · local</option>
           <option value="openrouter">OpenRouter · quota-limited</option>
         </select></label>
+        {selectedProvider !== "openrouter" && <label className="provider-picker"><span>LOCAL MODEL</span><select className="provider-select" value={selectedModel} onChange={(event) => changeModel(event.target.value)} disabled={providerLocked} aria-label="Local model for this conversation">
+          <option value="">AUTO / SAVED DEFAULT</option>
+          {availableModels.map((model) => <option key={model.name} value={model.name}>{model.name}</option>)}
+        </select></label>}
         <span className="encrypted-label"><i /> SESSION ACTIVE</span>
       </div>
       <div className="message-stream">
@@ -1670,6 +2235,7 @@ function ChatPanel({
             <div className="message-avatar">{message.role === "assistant" ? "J" : "S"}</div>
             <div className="message-body">
               <div className="message-meta"><strong>{message.role === "assistant" ? "JARVIS" : "OPERATOR"}</strong><time>{new Date(message.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></div>
+              {message.role === "assistant" && message.model && <small className="message-model" title={message.modelReason}>{message.provider === "openrouter" ? "OPENROUTER" : "OLLAMA"} · {message.model}</small>}
               <FormattedText text={message.content} />
               {message.role === "assistant" && <button className="message-speak" onClick={() => speakMessage(message.content)} title="Speak response">▶ <span>Listen</span></button>}
             </div>
@@ -1681,16 +2247,16 @@ function ChatPanel({
       {errorMessage && <div className="inline-error"><span>!</span>{errorMessage}</div>}
       {messages.length === 0 && (
         <div className="suggestion-row">
-          {suggestions.map((item) => <button key={item.title} onClick={() => chooseSuggestion(item.prompt)}><span>{item.icon}</span>{item.title}<b>↗</b></button>)}
+          {modeSuggestions[mode].map((item) => <button key={item.title} onClick={() => chooseSuggestion(item.prompt)}><span>{item.icon}</span>{item.title}<b>↗</b></button>)}
         </div>
       )}
       <form className="composer" onSubmit={submit}>
         <button type="button" className={`mic-button ${isListening ? "mic-active" : ""}`} onClick={isListening ? stopListening : () => void startListening()} aria-label={isListening ? "Stop voice input" : isStartingVoice ? "Requesting microphone permission" : "Start voice input"} aria-pressed={isListening} title={!voiceEnabled ? "Voice assistant disabled" : isListening ? "Stop listening" : isStartingVoice ? "Waiting for microphone permission" : "Voice input"} disabled={!voiceEnabled || isStartingVoice || busy}>{isListening ? "■" : "◖"}</button>
-        <input id="chat-input" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={isStartingVoice ? "Waiting for microphone permission…" : isListening ? "Listening for your command…" : "Transmit a command to JARVIS…"} aria-label="Message JARVIS" disabled={busy} />
+        <input id="chat-input" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={isStartingVoice ? "Waiting for microphone permission…" : isListening ? "Listening for your command…" : mode === "analysis" ? "Describe what you would like me to analyze…" : mode === "creative" ? "What would you like to imagine or create?" : mode === "execution" ? "Ask about the active task…" : "How can I assist you?"} aria-label="Message JARVIS" disabled={busy} />
         <span className="composer-shortcut">↵</span>
         <button className="send-button" type="submit" disabled={!draft.trim() || busy} aria-label="Send message" title="Send message">↑</button>
       </form>
-      <div className="composer-note"><span>AI GENERATED CONTENT MAY NEED VERIFICATION</span><span>VOICE {isStartingVoice ? "REQUESTING" : isListening ? "ACTIVE" : "STANDBY"} · {isListening ? "●" : "○"}</span></div>
+      <div className="composer-note"><span>AI GENERATED CONTENT MAY NEED VERIFICATION</span><span>{jarvisModeLabel(mode)} · VOICE {isStartingVoice ? "REQUESTING" : isListening ? "ACTIVE" : "STANDBY"} · {isListening ? "●" : "○"}</span></div>
     </section>
   );
 }
@@ -1812,7 +2378,7 @@ function SystemTaskbar({ metrics }: { metrics: SystemMetrics | null }) {
         <div><span>RAM</span><b>{metrics.memory.usagePercent.toFixed(0)}%</b></div>
         <div><span>DISK</span><b>{metrics.disk ? `${metrics.disk.usagePercent.toFixed(0)}%` : "—"}</b></div>
         {metrics.battery && <div><span>BATTERY</span><b>{metrics.battery.percent}% · {metrics.battery.pluggedIn ? (metrics.battery.charging ? "CHARGING" : "PLUGGED IN") : "ON BATTERY"}</b></div>}
-        <div><span>NET</span><b>{metrics.network.length ? "ONLINE" : "NONE"}</b></div>
+        <div><span>NET IF</span><b>{metrics.network.length ? "PRESENT" : "NONE"}</b></div>
         <time>{new Date(metrics.capturedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
       </> : <div className="system-taskbar-loading">Awaiting local telemetry</div>}
     </section>
@@ -1825,7 +2391,8 @@ function SystemDashboardPanel({ metrics }: { metrics: SystemMetrics | null }) {
     { label: "CPU", value: `${metrics.cpu.usagePercent.toFixed(1)}%`, detail: `${metrics.cpu.cores} cores · ${metrics.cpu.model}`, percent: metrics.cpu.usagePercent },
     { label: "Memory", value: `${metrics.memory.usagePercent.toFixed(1)}%`, detail: `${formatBytes(metrics.memory.usedBytes)} used · ${formatBytes(metrics.memory.totalBytes)} total`, percent: metrics.memory.usagePercent },
     { label: "Disk", value: metrics.disk ? `${metrics.disk.usagePercent.toFixed(1)}%` : "Unavailable", detail: metrics.disk ? `${formatBytes(metrics.disk.freeBytes)} free · ${metrics.disk.drive}` : "No fixed disk reported", percent: metrics.disk?.usagePercent ?? 0 },
-    { label: "Battery", value: metrics.battery ? `${metrics.battery.percent}%` : "Unavailable", detail: metrics.battery ? `${metrics.battery.pluggedIn ? (metrics.battery.charging ? "Charging · plugged in" : "Plugged in · not charging") : "On battery"}` : "No battery telemetry reported", percent: metrics.battery?.percent ?? 0 }
+    { label: "Battery", value: metrics.battery ? `${metrics.battery.percent}%` : "Unavailable", detail: metrics.battery ? `${metrics.battery.pluggedIn ? (metrics.battery.charging ? "Charging · plugged in" : "Plugged in · not charging") : "On battery"}` : "No battery telemetry reported", percent: metrics.battery?.percent ?? 0 },
+    { label: "GPU VRAM", value: metrics.gpu ? `${metrics.gpu.usagePercent.toFixed(1)}%` : "Unavailable", detail: metrics.gpu ? `${formatBytes(metrics.gpu.usedBytes)} used · ${formatBytes(metrics.gpu.totalBytes)} total · ${metrics.gpu.name}` : "NVIDIA telemetry unavailable", percent: metrics.gpu?.usagePercent ?? 0 }
   ];
   return (
     <section className="wide-panel system-dashboard">
@@ -1845,6 +2412,415 @@ function SystemDashboardPanel({ metrics }: { metrics: SystemMetrics | null }) {
       </div>
     </section>
   );
+}
+
+function LocalModelManagerPanel({
+  apiUrl, metrics, status, selectedProvider, providerStatus, microphone, backendOnline
+}: {
+  apiUrl: (path: string) => string;
+  metrics: SystemMetrics | null;
+  status: StatusPayload | null;
+  selectedProvider: AIProviderId;
+  providerStatus: string;
+  microphone: string;
+  backendOnline: boolean | null;
+}) {
+  const [inventory, setInventory] = useState<OllamaModelsPayload | null>(null);
+  const [inventoryError, setInventoryError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [modelName, setModelName] = useState("llama3.2:3b");
+  const [preflight, setPreflight] = useState<ModelPreflight | null>(null);
+  const [preflighting, setPreflighting] = useState(false);
+  const [pullJob, setPullJob] = useState<{ jobId: string; model: string; status: string; progress?: { status?: string; completed?: number; total?: number }; error?: string } | null>(null);
+  const [actionMessage, setActionMessage] = useState("");
+  const [busyAction, setBusyAction] = useState("");
+  const [modelInfo, setModelInfo] = useState<{ name: string; value: unknown } | null>(null);
+  const [benchmark, setBenchmark] = useState<Record<string, unknown> | null>(null);
+  const [benchmarkJob, setBenchmarkJob] = useState<ModelBenchmarkJob | null>(null);
+  const [showComparison, setShowComparison] = useState(false);
+  const [preferenceDraft, setPreferenceDraft] = useState<OllamaModelPreferences | null>(null);
+
+  const refreshModels = useCallback(async () => {
+    setLoading(true);
+    setInventoryError("");
+    try {
+      const response = await fetch(apiUrl("/api/ollama/models"), { credentials: "include", cache: "no-store" });
+      const payload = await response.json() as OllamaModelsPayload | { error?: { message?: string } };
+      if (!response.ok) throw new Error("error" in payload ? payload.error?.message ?? `Inventory returned ${response.status}.` : `Inventory returned ${response.status}.`);
+      if (!("models" in payload) || !Array.isArray(payload.models)) throw new Error("Ollama returned an invalid inventory.");
+      setInventory(payload);
+      setPreferenceDraft((current) => current ?? payload.preferences);
+    } catch (error) {
+      setInventory(null);
+      setInventoryError(error instanceof Error ? error.message : "Ollama inventory is unavailable.");
+    } finally {
+      setLoading(false);
+    }
+  }, [apiUrl]);
+
+  useEffect(() => {
+    void refreshModels();
+    const timer = window.setInterval(() => void refreshModels(), 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshModels]);
+
+  useEffect(() => {
+    if (!pullJob?.jobId || pullJob.status !== "running") return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const response = await fetch(apiUrl(`/api/ollama/models/pull/${encodeURIComponent(pullJob.jobId)}`), { credentials: "include", cache: "no-store" });
+        const payload = await response.json() as typeof pullJob & { error?: { message?: string } };
+        if (!response.ok) throw new Error(payload.error?.message ?? `Pull status returned ${response.status}.`);
+        if (!active) return;
+        setPullJob((current) => current?.jobId === pullJob.jobId ? payload : current);
+        if (payload.status === "completed") {
+          setActionMessage(`${payload.model} installation completed.`);
+          void refreshModels();
+        }
+        if (payload.status === "failed") setActionMessage(payload.error ?? `${pullJob.model} failed.`);
+      } catch (error) {
+        if (active) setActionMessage(error instanceof Error ? error.message : "Could not read Ollama pull status.");
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [apiUrl, pullJob?.jobId, pullJob?.model, pullJob?.status, refreshModels]);
+
+  useEffect(() => {
+    if (!benchmarkJob?.jobId || !["running", "cancelling"].includes(benchmarkJob.status)) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const response = await fetch(apiUrl(`/api/ollama/benchmarks/${encodeURIComponent(benchmarkJob.jobId)}`), {
+          credentials: "include",
+          cache: "no-store"
+        });
+        const payload = await response.json() as ModelBenchmarkJob & { error?: { message?: string } };
+        if (!response.ok) throw new Error(payload.error?.message ?? `Benchmark status returned ${response.status}.`);
+        if (!active) return;
+        if (payload.jobId !== benchmarkJob.jobId) throw new Error("Ollama returned a mismatched benchmark job ID.");
+        setBenchmarkJob(payload);
+        if (payload.status === "completed" && payload.result) {
+          setBenchmark(payload.result);
+          setActionMessage(`${payload.model} benchmark finished: ${String(payload.result.completed ?? 0)} / ${String(payload.result.total ?? 0)} deterministic checks passed.`);
+          void refreshModels();
+        } else if (payload.status === "failed" || payload.status === "cancelled") {
+          setActionMessage(payload.error ?? `${payload.model} benchmark ${payload.status}.`);
+          if (payload.result) setBenchmark(payload.result);
+          void refreshModels();
+        }
+      } catch (error) {
+        if (active) setActionMessage(error instanceof Error ? error.message : "Could not read benchmark status.");
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [apiUrl, benchmarkJob?.jobId, benchmarkJob?.status, refreshModels]);
+
+  const checkRequirements = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const model = modelName.trim();
+    if (!model || preflighting) return;
+    setPreflighting(true);
+    setPreflight(null);
+    try {
+      const response = await fetch(apiUrl("/api/ollama/models/preflight"), {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ model })
+      });
+      const payload = await response.json() as ModelPreflight | { error?: { message?: string } };
+      if (!response.ok) throw new Error("error" in payload ? payload.error?.message ?? `Preflight returned ${response.status}.` : `Preflight returned ${response.status}.`);
+      if (!("estimatedSizeBytes" in payload)) throw new Error("The Ollama preflight response was invalid.");
+      setPreflight(payload);
+      setActionMessage(payload.installed ? `${model} is already installed.` : payload.canDownload ? "Preflight completed; review the estimate before confirming." : payload.diskCheck);
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : "Model requirements could not be verified.");
+    } finally {
+      setPreflighting(false);
+    }
+  };
+
+  const startPull = async () => {
+    if (!preflight || preflight.model !== modelName.trim() || preflight.installed || !preflight.canDownload) return;
+    const memoryNote = preflight.canLoad ? "Estimated resources may permit loading." : "Current memory estimate may not support loading this model.";
+    const confirmation = `Download ${preflight.model}?\nEstimated size: ${formatBytes(preflight.estimatedSizeBytes)} (${preflight.sizeSource}).\n${preflight.diskCheck}\n${memoryNote}\n${preflight.resources.gpu?.name ?? "GPU not reported"} · free VRAM ${preflight.resources.freeVramBytes === null ? "unknown" : formatBytes(preflight.resources.freeVramBytes)}.\nProceed only if you approve this download.`;
+    if (!window.confirm(confirmation)) return;
+    try {
+      const response = await fetch(apiUrl("/api/ollama/models/pull"), {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ model: preflight.model, confirmedEstimateBytes: preflight.estimatedSizeBytes, confirmed: true })
+      });
+      const payload = await response.json() as { jobId?: string; model?: string; error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `Pull returned ${response.status}.`);
+      if (!payload.jobId || payload.model !== preflight.model) throw new Error("Ollama did not return a valid pull job.");
+      setPullJob({ jobId: payload.jobId, model: payload.model, status: "running", progress: { status: "Starting" } });
+      setPreflight(null);
+      setActionMessage("Ollama pull started; progress is read from its live stream.");
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : "The model download could not be started.");
+    }
+  };
+
+  const savePreferences = async (next: OllamaModelPreferences) => {
+    setBusyAction("preferences");
+    try {
+      const response = await fetch(apiUrl("/api/ollama/preferences"), {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify(next)
+      });
+      const payload = await response.json() as { preferences?: OllamaModelPreferences; error?: { message?: string } };
+      if (!response.ok || !payload.preferences) throw new Error(payload.error?.message ?? `Preferences returned ${response.status}.`);
+      setPreferenceDraft(payload.preferences);
+      setActionMessage("Model preferences saved locally.");
+      await refreshModels();
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : "Model preferences could not be saved.");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const modelAction = async (model: string, action: "load" | "unload" | "delete") => {
+    if (busyAction) return;
+    if (action === "delete" && !window.confirm(`Permanently remove ${model}? Llama 3.2 3B and the current default are protected.`)) return;
+    setBusyAction(`${model}:${action}`);
+    try {
+      const response = await fetch(apiUrl(`/api/ollama/models/${encodeURIComponent(model)}/${action}`), { method: "POST", credentials: "include" });
+      const payload = await response.json() as { status?: string; verified?: boolean; error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `${action} returned ${response.status}.`);
+      if (action !== "delete" && payload.verified !== true) throw new Error(`Ollama did not verify ${action}.`);
+      setActionMessage(`${model}: ${payload.status}.`);
+      await refreshModels();
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : `${action} failed.`);
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const showModelInfo = async (model: string) => {
+    setBusyAction(`${model}:info`);
+    try {
+      const response = await fetch(apiUrl(`/api/ollama/models/${encodeURIComponent(model)}/info`), { credentials: "include", cache: "no-store" });
+      const payload = await response.json() as unknown;
+      if (!response.ok) throw new Error(`Model information returned ${response.status}.`);
+      setModelInfo({ name: model, value: payload });
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : "Model information unavailable.");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const testModel = async (model: string) => {
+    if (benchmarkJob && ["running", "cancelling"].includes(benchmarkJob.status)) return;
+    const item = inventory?.models.find((candidate) => candidate.name === model || candidate.name === `${model}:latest`);
+    if (item?.capabilities?.includes("embedding")) {
+      setActionMessage(`${model} is an embedding model and cannot be tested with chat prompts.`);
+      return;
+    }
+    if (!window.confirm(`Run nine genuine sequential Ollama tests for ${model}? This loads the model, measures system resources, and unloads it afterward if it was not already loaded. You can cancel during the tests.`)) return;
+    setBusyAction(`${model}:benchmark`);
+    setBenchmark(null);
+    try {
+      const response = await fetch(apiUrl(`/api/ollama/models/${encodeURIComponent(model)}/benchmark`), {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
+        body: JSON.stringify({ confirmed: true })
+      });
+      const payload = await response.json() as { jobId?: string; model?: string; status?: string; progress?: { completed: number; total: number }; error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `Benchmark returned ${response.status}.`);
+      if (!payload.jobId || payload.model !== model || payload.status !== "running" || !payload.progress) {
+        throw new Error("Ollama did not return a valid benchmark job.");
+      }
+      setBenchmarkJob({ jobId: payload.jobId, model, status: "running", progress: payload.progress });
+      setActionMessage(`${model} benchmark running with live progress and resource sampling.`);
+    } catch (error) {
+      setActionMessage(error instanceof Error ? error.message : "Model benchmark failed.");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const cancelBenchmark = async () => {
+    if (!benchmarkJob || benchmarkJob.status !== "running") return;
+    setBenchmarkJob({ ...benchmarkJob, status: "cancelling" });
+    try {
+      const response = await fetch(apiUrl(`/api/ollama/benchmarks/${encodeURIComponent(benchmarkJob.jobId)}/cancel`), {
+        method: "POST",
+        credentials: "include"
+      });
+      const payload = await response.json() as { error?: { message?: string } };
+      if (!response.ok) throw new Error(payload.error?.message ?? `Benchmark cancellation returned ${response.status}.`);
+      setActionMessage(`Cancelling ${benchmarkJob.model} after the current Ollama request stops.`);
+    } catch (error) {
+      setBenchmarkJob({ ...benchmarkJob, status: "running" });
+      setActionMessage(error instanceof Error ? error.message : "Benchmark cancellation failed.");
+    }
+  };
+
+  const providerName = selectedProvider === "auto" ? "Auto routing" : selectedProvider === "ollama" ? "Ollama" : "OpenRouter";
+  const providerModel = selectedProvider === "openrouter" ? status?.providers?.openrouter?.model : status?.providers?.ollama?.model;
+  const inventoryCards = [
+    { label: "Configured model", value: inventory ? `${inventory.activeModel}${inventory.activeModelAvailable ? " · installed" : " · unavailable"}` : inventoryError || (loading ? "Checking…" : "Not reported"), detail: "Ollama service configuration; loaded processes are separately verified via /api/ps." },
+    { label: "Default model", value: inventory?.defaultModel ?? "Not reported", detail: "Saved model preference for new local requests." },
+    { label: "Loaded processes", value: inventory ? inventory.loadedModels.map((model) => model.name).join(", ") || "None reported" : "Unavailable", detail: "Ollama /api/ps response; keep-alive may retain a runner." },
+    { label: "Selected provider", value: `${providerName} · ${providerModel ?? providerStatus}`, detail: "Provider preference is not changed automatically." },
+    { label: "Installed models", value: inventory ? String(inventory.models.length) : "Unavailable", detail: "Live /api/tags inventory." },
+    { label: "Local voice", value: status?.voice ? `${status.voice.recognitionMode ?? "Not reported"} · ${status.voice.wakeEngine ?? "Not reported"}` : "Not reported", detail: `Microphone: ${microphone}` },
+    { label: "Embedding model", value: inventory?.models.find((model) => model.capabilities?.includes("embedding"))?.name ?? "Not installed", detail: "Actual Ollama capability metadata; no vector index is configured." },
+    { label: "System RAM", value: metrics ? `${metrics.memory.usagePercent.toFixed(1)}% used` : "Unavailable", detail: metrics ? `${formatBytes(metrics.memory.freeBytes)} free / ${formatBytes(metrics.memory.totalBytes)}` : "System telemetry unavailable" },
+    { label: "GPU / VRAM", value: metrics?.gpu?.name ?? "Not reported", detail: metrics?.gpu ? `${formatBytes(metrics.gpu.usedBytes)} / ${formatBytes(metrics.gpu.totalBytes)} · actual nvidia-smi reading` : "No NVIDIA telemetry available" }
+  ];
+  const roles = [
+    ["assistant", "General Assistant"], ["research", "Research Agent"], ["programming", "Programming requests"],
+    ["knowledge_retrieval", "Knowledge / embedding"], ["task_planning", "Task Planning Agent"],
+    ["productivity", "Productivity Agent"], ["document", "Document Agent"], ["system", "System Agent"], ["memory", "Memory Agent"]
+  ] as const;
+  const pct = pullJob?.progress?.completed !== undefined && pullJob.progress.total
+    ? Math.min(100, Math.round(pullJob.progress.completed / pullJob.progress.total * 100))
+    : undefined;
+
+  return <section className="wide-panel offline-intelligence">
+    <div className="section-heading">
+      <div><span className="heading-kicker">SYSTEM SETTINGS / LOCAL MODEL INTELLIGENCE</span><h2>Ollama Model Command</h2></div>
+      <div className="model-manager-actions">
+        <button className="offline-configure-model" type="button" onClick={() => setShowComparison(!showComparison)}>{showComparison ? "Hide comparison" : "Compare Models"}</button>
+        <button className="secondary-button" type="button" onClick={() => void refreshModels()} disabled={loading}>{loading ? "Discovering…" : "Refresh / discover"}</button>
+      </div>
+    </div>
+    <p className="offline-intelligence-note">Inventory and running processes are read from Ollama. Registry checks contact the public Ollama Registry only when requested. Actions and downloads require explicit confirmation.</p>
+    {benchmarkJob && ["running", "cancelling"].includes(benchmarkJob.status) && <div className="model-download-progress benchmark-job-progress" role="status">
+      <div><strong>Testing {benchmarkJob.model}</strong><span>{benchmarkJob.status === "cancelling" ? "Cancelling…" : `${benchmarkJob.progress.completed} / ${benchmarkJob.progress.total} tests`}</span></div>
+      {benchmarkJob.progress.total > 0 && <div className="system-meter-track"><i style={{ width: `${Math.min(100, Math.round(benchmarkJob.progress.completed / benchmarkJob.progress.total * 100))}%` }} /></div>}
+      <small>Genuine Ollama responses · system-wide RAM/GPU samples · no fabricated progress</small>
+      {benchmarkJob.status === "running" && <button className="offline-configure-model" type="button" onClick={() => void cancelBenchmark()}>Cancel test</button>}
+    </div>}
+    {benchmarkJob?.status === "failed" && benchmarkJob.error && <p className="offline-intelligence-error" role="alert">{benchmarkJob.error}</p>}
+    {inventoryError && <p className="offline-intelligence-error" role="status">{inventoryError}</p>}
+    {backendOnline === false && <p className="offline-intelligence-error">The local JARVIS API is unavailable; model status and controls cannot be verified.</p>}
+    <div className="offline-status-grid">{inventoryCards.map((card) => <article className="offline-status-card" key={card.label}><span>{card.label}</span><strong>{card.value}</strong><small>{card.detail}</small></article>)}</div>
+    <div className="offline-model-section">
+      <div className="offline-model-heading"><div><span className="heading-kicker">OLLAMA /api/tags + /api/ps</span><h3>Installed Models</h3></div><span className={`settings-chip ${inventory ? "offline-connected" : "offline-unavailable"}`}>{inventory?.status ?? (loading ? "CHECKING" : "UNAVAILABLE")}</span></div>
+      {inventory?.models.length ? <div className="offline-model-list">{inventory.models.map((model) => {
+        const protectedModel = model.name === "llama3.2:3b" || model.name === "llama3.2:latest" || model.name === inventory.defaultModel || model.loaded;
+        const benchmarkRow = inventory.benchmarks.find((item) => item.model === model.name);
+        const summary = summarizeModelBenchmark(benchmarkRow?.results);
+        const benchmarkBusy = Boolean(benchmarkJob && ["running", "cancelling"].includes(benchmarkJob.status));
+        const isEmbedding = model.capabilities?.includes("embedding") ?? false;
+        return <article className="offline-model-row model-manager-row" key={model.name}>
+          <div className="model-manager-identity"><strong>{model.name}</strong>{model.name === inventory.defaultModel && <span className="offline-active-model">DEFAULT</span>}{model.loaded && <span className="model-loaded-chip">LOADED</span>}</div>
+          <span>{formatBytes(model.sizeBytes)}</span>
+          <small>{model.details?.family ?? "Type not reported"} · {model.details?.parameterSize ?? "size not reported"}{model.details?.quantizationLevel ? ` · ${model.details.quantizationLevel}` : ""}{model.capabilities?.length ? ` · ${model.capabilities.join(", ")}` : ""}</small>
+          <small>{model.loaded ? `Loaded · VRAM ${model.sizeVramBytes === undefined ? "not reported" : formatBytes(model.sizeVramBytes)}` : "Unloaded"} · {model.lastUsedAt ? `Last used ${new Date(model.lastUsedAt).toLocaleString()}` : "Last used not recorded"}{benchmarkRow ? ` · Tested ${new Date(benchmarkRow.completedAt).toLocaleString()}` : ""}</small>
+          {summary && <small className="model-benchmark-summary">Last genuine test: {summary.passed}/{summary.total} passed{summary.averageLatencyMs === null ? "" : ` · average ${Math.round(summary.averageLatencyMs)} ms`}{summary.averageTokensPerSecond === null ? "" : ` · ${summary.averageTokensPerSecond.toFixed(1)} tokens/s`}</small>}
+          <div className="model-manager-actions">
+            {!model.loaded ? <button className="offline-configure-model" type="button" onClick={() => void modelAction(model.name, "load")} disabled={Boolean(busyAction) || benchmarkBusy}>Load</button> : <button className="offline-configure-model" type="button" onClick={() => void modelAction(model.name, "unload")} disabled={Boolean(busyAction) || benchmarkBusy}>Unload</button>}
+            {model.name !== inventory.defaultModel && <button className="offline-configure-model" type="button" onClick={() => preferenceDraft && void savePreferences({ ...preferenceDraft, defaultModel: model.name, agentModels: { ...preferenceDraft.agentModels, assistant: model.name } })} disabled={Boolean(busyAction) || benchmarkBusy}>Set Default</button>}
+            <button className="offline-configure-model" type="button" onClick={() => void showModelInfo(model.name)} disabled={Boolean(busyAction) || benchmarkBusy}>Info</button>
+            <button className="offline-configure-model" type="button" onClick={() => void testModel(model.name)} disabled={Boolean(busyAction) || benchmarkBusy || isEmbedding} title={isEmbedding ? "Embedding models cannot be benchmarked with chat prompts" : undefined}>Test Model</button>
+            <button className="offline-configure-model model-remove-button" type="button" onClick={() => void modelAction(model.name, "delete")} disabled={Boolean(busyAction) || benchmarkBusy || protectedModel}>Remove</button>
+          </div>
+        </article>;
+      })}</div> : <p className="system-dashboard-empty">{inventory ? "Ollama reported no installed models." : "Model inventory is unavailable."}</p>}
+      {showComparison && <ModelComparison models={inventory?.benchmarks ?? []} />}
+      {inventory && (inventory.unavailableModels?.length ?? 0) > 0 && <div className="model-recommendations model-unavailable-list"><span className="heading-kicker">PREVIOUSLY SEEN · CURRENTLY UNAVAILABLE</span>
+       <div>{inventory.unavailableModels?.map((item) => <span key={item.name}>{item.name} · last seen {new Date(item.lastSeenAt).toLocaleDateString()}</span>)}</div>
+      </div>}
+      <div className="model-recommendations"><span className="heading-kicker">OPTIONAL RECOMMENDATIONS · NOT AUTO-INSTALLED</span><div>{inventory?.recommendations.map((item) => {
+       const installed = inventory?.models.some((model) => model.name === item.model || model.name === `${item.model}:latest`) ?? false;
+        return <button key={item.model} type="button" title={`${item.type} · ${installed ? "installed" : "not installed; verify registry tag"}`} onClick={() => { setModelName(item.model); setPreflight(null); }}>{item.model} · {installed ? "installed" : "not installed"}</button>;
+      })}</div></div>
+      <form className="offline-model-download" onSubmit={(event) => void checkRequirements(event)}>
+        <label htmlFor="offline-model-name">Manual model discovery</label>
+        <div><input id="offline-model-name" value={modelName} onChange={(event) => { setModelName(event.target.value); setPreflight(null); }} maxLength={200} disabled={pullJob?.status === "running"} />
+          <button className="secondary-button" type="submit" disabled={preflighting || !modelName.trim() || backendOnline !== true}>{preflighting ? "Checking…" : "Check requirements"}</button>
+          {preflight && !preflight.installed && <button className="primary-button" type="button" onClick={() => void startPull()} disabled={!preflight.canDownload || preflight.model !== modelName.trim() || pullJob?.status === "running"}>Confirm download</button>}</div>
+        {preflight && <div className="model-preflight">
+          <strong>{preflight.model} · estimated download {formatBytes(preflight.estimatedSizeBytes)}</strong>
+          <span>Size source: {preflight.sizeSource}</span>
+          <span>RAM {formatBytes(preflight.resources.freeRamBytes)} free / {formatBytes(preflight.resources.totalRamBytes)} · runtime estimate {formatBytes(preflight.resources.estimatedRuntimeBytes)}</span>
+          <span>GPU {preflight.resources.gpu?.name ?? "not reported"} · VRAM free {preflight.resources.freeVramBytes === null ? "unknown" : formatBytes(preflight.resources.freeVramBytes)}</span>
+          <span>Model storage {preflight.resources.diskDrive ?? "unknown"}: {preflight.resources.diskFreeBytes === null ? "unavailable" : `${formatBytes(preflight.resources.diskFreeBytes)} free`} · {preflight.diskCheck} {preflight.resources.diskSource ? `(${preflight.resources.diskSource})` : ""}</span>
+          <span>{preflight.canLoad ? "Current estimates may permit loading." : preflight.cpuFallbackPossible ? "CPU-only fallback may be possible, not guaranteed." : "Available RAM and VRAM are below the conservative runtime estimate."}</span>
+          <small>{preflight.resources.estimateNote} Ollama's model directory may be on a different drive than the reported system disk.</small>
+        </div>}
+        <p>Downloads are opt-in. Registry size is an estimate; cached layers can reduce transfer size. Downloading does not load a model.</p>
+        {actionMessage && <p className="offline-model-action" role="status">{actionMessage}</p>}
+        {pullJob && <div className="model-download-progress" role="status"><div><strong>{pullJob.model}</strong><span>{pullJob.progress?.status ?? pullJob.status}</span></div>
+          {pct !== undefined && <div className="system-meter-track"><i style={{ width: `${pct}%` }} /></div>}
+          {pullJob.progress?.completed !== undefined && pullJob.progress.total !== undefined
+            ? <small>{formatBytes(pullJob.progress.completed)} / {formatBytes(pullJob.progress.total)} · {pct}% reported by Ollama</small>
+            : <small>Ollama has not reported byte totals; no estimated percentage is shown.</small>}
+          {pullJob.error && <p className="offline-intelligence-error">{pullJob.error}</p>}</div>}
+      </form>
+    </div>
+    {preferenceDraft && <div className="offline-model-section">
+      <div className="offline-model-heading"><div><span className="heading-kicker">PERSISTED LOCAL ROUTER SETTINGS</span><h3>Model Routing & Agent Preferences</h3></div></div>
+      <div className="model-preferences-grid">
+        <label className="voice-setting"><span>Default model</span><select value={preferenceDraft.defaultModel} onChange={(event) => setPreferenceDraft({ ...preferenceDraft, defaultModel: event.target.value })}>
+          {!inventory?.models.some((item) => item.name === preferenceDraft.defaultModel) && <option value={preferenceDraft.defaultModel}>{preferenceDraft.defaultModel} · unavailable</option>}
+          {inventory?.models.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+        </select></label>
+        <label className="voice-setting"><span>Model keep-alive</span><select value={preferenceDraft.keepAlive} onChange={(event) => setPreferenceDraft({ ...preferenceDraft, keepAlive: event.target.value })}>
+          {["0", "30s", "1m", "5m", "10m", "30m", "1h", "24h"].map((item) => <option key={item} value={item}>{item === "0" ? "Unload after request" : item}</option>)}
+        </select></label>
+        <label className="model-routing-toggle"><input type="checkbox" checked={preferenceDraft.automaticRouting} onChange={(event) => setPreferenceDraft({ ...preferenceDraft, automaticRouting: event.target.checked })} /><span>Automatic model routing</span></label>
+      </div>
+      <div className="model-agent-assignments">{roles.map(([role, label]) => <label className="voice-setting" key={role}><span>{label}</span><select value={preferenceDraft.agentModels[role] ?? preferenceDraft.defaultModel} onChange={(event) => setPreferenceDraft({
+        ...preferenceDraft, agentModels: { ...preferenceDraft.agentModels, [role]: event.target.value }
+      })}>{inventory?.models.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>)}</div>
+      <div className="model-manager-actions"><button className="primary-button" type="button" onClick={() => void savePreferences(preferenceDraft)} disabled={Boolean(busyAction)}>Save routing preferences</button>
+        <small>Model assignments are saved locally. Existing five agents remain tool-specialized; they do not each launch an independent LLM process.</small></div>
+    </div>}
+    {(modelInfo || benchmark) && <div className="offline-model-section model-results-panel">
+      <div className="offline-model-heading"><div><span className="heading-kicker">OLLAMA-REPORTED RESULTS</span><h3>{modelInfo ? `Model Information · ${modelInfo.name}` : `Benchmark · ${String(benchmark?.model ?? "")}`}</h3></div><button className="offline-configure-model" type="button" onClick={() => { setModelInfo(null); setBenchmark(null); }}>Close</button></div>
+      {modelInfo && <pre>{JSON.stringify(modelInfo.value, null, 2)}</pre>}
+      {benchmark && <BenchmarkResults result={benchmark} />}
+    </div>}
+  </section>;
+}
+
+function BenchmarkResults({ result }: { result: Record<string, unknown> }) {
+  const tests = Array.isArray(result.tests) ? result.tests as Array<Record<string, unknown>> : [];
+  return <div className="benchmark-result-list"><p>{String(result.completed ?? "—")} / {String(result.total ?? "—")} checks passed. Throughput appears only when Ollama reports token counts and duration.</p>
+    {tests.map((item) => <article key={String(item.id)}><strong>{String(item.id).replace(/_/g, " ")}</strong>
+      <span className={item.passed === true ? "benchmark-pass" : "benchmark-fail"}>{item.passed === true ? "PASSED" : "FAILED"}</span>
+      <small>{String(item.latencyMs ?? "—")} ms{typeof item.tokensPerSecond === "number" ? ` · ${item.tokensPerSecond} tokens/s` : " · tokens/s unavailable"}</small>
+      {typeof item.error === "string" && <small>{item.error}</small>}
+      {typeof item.responsePreview === "string" && <p>{item.responsePreview}</p>}</article>)}
+    {typeof result.consistency === "boolean" && <small>Exact repeated-answer consistency: {result.consistency ? "match" : "did not match"}</small>}
+  </div>;
+}
+
+function ModelComparison({ models }: { models: Array<{ model: string; results: Record<string, unknown>; completedAt: string }> }) {
+  const rows = models.map((item) => ({ ...item, summary: summarizeModelBenchmark(item.results) }))
+    .filter((item): item is typeof item & { summary: ModelBenchmarkSummary } => item.summary !== null)
+    .sort((left, right) => {
+      const reliability = right.summary.passed / Math.max(1, right.summary.total) - left.summary.passed / Math.max(1, left.summary.total);
+      if (reliability !== 0) return reliability;
+      return (left.summary.averageLatencyMs ?? Number.POSITIVE_INFINITY) - (right.summary.averageLatencyMs ?? Number.POSITIVE_INFINITY);
+    });
+  if (!rows.length) return <div className="model-comparison"><h4>Measured model comparison</h4><p>No completed benchmark results are stored yet. Run a genuine Test Model benchmark to populate this comparison.</p></div>;
+  const recommended = rows[0];
+  return <div className="model-comparison">
+    <h4>Measured model comparison</h4>
+    <p>Sorted by passed-test ratio, then average response latency. This is a comparison of recorded tests, not a claim that one model is universally better. RAM and VRAM are system-wide peaks, not model-attributed usage.</p>
+    <div className="model-comparison-table-wrap"><table className="model-comparison-table">
+      <thead><tr><th>Model</th><th>Reliability</th><th>Avg latency</th><th>Avg throughput</th><th>Peak system RAM</th><th>Peak GPU memory</th><th>Last tested</th></tr></thead>
+      <tbody>{rows.map((row) => <tr key={row.model}>
+        <th scope="row">{row.model}{row.model === recommended.model && <span className="offline-active-model"> BEST MEASURED</span>}</th>
+        <td>{row.summary.passed}/{row.summary.total}</td>
+        <td>{row.summary.averageLatencyMs === null ? "Not reported" : `${Math.round(row.summary.averageLatencyMs)} ms`}</td>
+        <td>{row.summary.averageTokensPerSecond === null ? "Not reported by Ollama" : `${row.summary.averageTokensPerSecond.toFixed(1)} tokens/s`}</td>
+        <td>{row.summary.peakRamUsedBytes === null ? "Not reported" : formatBytes(row.summary.peakRamUsedBytes)}</td>
+        <td>{row.summary.peakGpuMemoryUsedBytes === null ? "Not reported" : formatBytes(row.summary.peakGpuMemoryUsedBytes)}</td>
+        <td>{new Date(row.completedAt).toLocaleString()}</td>
+      </tr>)}</tbody>
+    </table></div>
+  </div>;
 }
 
 function SystemPanel({ backendOnline, provider, providerStatus, providerModel, openrouterUsage, memory, agent, microphone, microphoneListening, activateMicrophone, statusMessage, refreshStatus }: {
@@ -1896,8 +2872,12 @@ function SystemPanel({ backendOnline, provider, providerStatus, providerModel, o
 
 function SettingsPanel({
   apiDraft, setApiDraft, saveApiBase, apiSaved, apiBase,
-  voiceSettings, updateVoiceSettings, voices, microphoneDevices, speakMessage, isSpeaking, stopSpeaking, microphone,
-  apiUrl, account, setAccount, preferences, setPreferences, lockPersonalAccess
+  voiceSettings, updateVoiceSettings, enableLocalWake, emergencyPrivacyShutdown, localWakeActive, localWakeStatus,
+  voices, microphoneDevices, speakMessage, isSpeaking, stopSpeaking, microphone,
+  apiUrl, account, setAccount, preferences, setPreferences, lockPersonalAccess,
+  clockPreferences, updateClockPreferences, clockSaveStatus,
+  interfacePreferences, updateInterfacePreferences, saveInterfacePreferences, interfaceSaveStatus,
+  onCameraStatusChange
 }: {
   apiDraft: string;
   setApiDraft: (value: string) => void;
@@ -1906,6 +2886,10 @@ function SettingsPanel({
   apiBase: string;
   voiceSettings: VoiceSettings;
   updateVoiceSettings: (update: Partial<VoiceSettings>) => void;
+  enableLocalWake: () => Promise<void>;
+  emergencyPrivacyShutdown: () => void;
+  localWakeActive: boolean;
+  localWakeStatus: string;
   voices: SpeechSynthesisVoice[];
   microphoneDevices: MediaDeviceInfo[];
   speakMessage: (value: string) => void;
@@ -1918,6 +2902,14 @@ function SettingsPanel({
   preferences: PersonalPreferences | null;
   setPreferences: (preferences: PersonalPreferences) => void;
   lockPersonalAccess: () => Promise<void>;
+  clockPreferences: ClockPreferences;
+  updateClockPreferences: (preferences: ClockPreferences) => void;
+  clockSaveStatus: string;
+  interfacePreferences: JarvisInterfacePreferences;
+  updateInterfacePreferences: (update: Partial<JarvisInterfacePreferences>) => void;
+  saveInterfacePreferences: () => Promise<void>;
+  interfaceSaveStatus: string;
+  onCameraStatusChange: (status: CameraStatus) => void;
 }) {
   const [provider, setProvider] = useState<"ollama" | "openrouter">(() => localStorage.getItem("jarvis.ai.settings.provider") === "openrouter" ? "openrouter" : "ollama");
   const [providerModel, setProviderModel] = useState(() => localStorage.getItem("jarvis.ai.settings.model") ?? "");
@@ -1952,18 +2944,33 @@ function SettingsPanel({
   const saveProvider = async (test = false) => {
     setProviderTest(test ? "Testing…" : "Saving…");
     const body = { provider, model: providerModel.trim(), baseUrl: providerBaseUrl.trim(), ...(provider === "ollama" && visionModel.trim() ? { visionModel: visionModel.trim() } : {}), ...(provider === "openrouter" && providerKey ? { apiKey: providerKey } : {}) };
-    const response = await fetch(apiUrl(test ? "/api/providers/test" : "/api/providers/settings"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const payload = await response.json() as { status?: string; message?: string; reply?: string; error?: { message?: string } };
-    setProviderTest(!response.ok ? payload.error?.message ?? payload.message ?? "Connection failed." : test ? `${payload.status ?? "Connected"}${payload.reply ? ` · ${payload.reply.slice(0, 80)}` : ""}` : "Saved");
-    if (response.ok && !test) {
-      localStorage.setItem("jarvis.ai.settings.provider", provider);
-      localStorage.setItem("jarvis.ai.settings.model", providerModel.trim());
-      localStorage.setItem("jarvis.ai.settings.baseUrl", providerBaseUrl.trim());
-      if (provider === "ollama") localStorage.setItem("jarvis.ai.settings.visionModel", visionModel.trim());
+    try {
+      const response = await fetch(apiUrl(test ? "/api/providers/test" : "/api/providers/settings"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const payload = await response.json() as {
+        status?: string;
+        message?: string;
+        reply?: string;
+        latencyMs?: number;
+        tokenUsage?: { totalTokens?: number };
+        error?: { message?: string };
+      };
+      setProviderTest(!response.ok
+        ? `${payload.status ?? "Connection failed"} · ${payload.message ?? payload.error?.message ?? "No further details."}`
+        : test
+          ? `${payload.status ?? "Connected"}${payload.latencyMs !== undefined ? ` · ${payload.latencyMs} ms` : ""}${payload.tokenUsage?.totalTokens !== undefined ? ` · ${payload.tokenUsage.totalTokens} tokens` : ""}${payload.reply ? ` · ${payload.reply.slice(0, 80)}` : ""}`
+          : "Saved");
+      if (response.ok && !test) {
+        localStorage.setItem("jarvis.ai.settings.provider", provider);
+        localStorage.setItem("jarvis.ai.settings.model", providerModel.trim());
+        localStorage.setItem("jarvis.ai.settings.baseUrl", providerBaseUrl.trim());
+        if (provider === "ollama") localStorage.setItem("jarvis.ai.settings.visionModel", visionModel.trim());
+      }
+    } catch (error) {
+      setProviderTest(error instanceof Error ? error.message : "The provider verification request failed.");
     }
   };
   return <section className="wide-panel settings-panel">
@@ -1987,6 +2994,7 @@ function SettingsPanel({
       {providerTest && <div className="settings-current"><span>PROVIDER STATUS</span><code>{providerTest}</code></div>}
       <div className="settings-note"><span>KEY SECURITY</span><p>OpenRouter credentials are sent only to the JARVIS backend and are never included in provider status responses or browser storage.</p></div>
     </div>
+    <ClockSettingsPanel preferences={clockPreferences} onChange={updateClockPreferences} saveStatus={clockSaveStatus} />
     <div className="settings-note">
       <span>ACCOUNT / PERSONALIZATION</span>
       {account ? <p>Signed in as <strong>{account.name}</strong> ({account.email}).</p> : <p>Sign in to save preferences across devices.</p>}
@@ -2013,6 +3021,21 @@ function SettingsPanel({
         <input name="password" type="password" required minLength={12} placeholder="Password" />
         <button className="primary-button" type="submit">Sign in</button>
       </form>}
+    </div>
+    <div className="voice-settings interface-preferences-panel">
+      <div className="voice-settings-heading"><div><span className="heading-kicker">LIVE INTERFACE / MODE ENGINE</span><h3>Appearance and interaction</h3></div><span className="voice-capability good">ADAPTIVE DISPLAY</span></div>
+      <p className="interface-preferences-copy">JARVIS changes its visual tone from active voice, request, and agent-task state. Display preferences do not change provider or assistant behavior.</p>
+      <div className="voice-settings-grid">
+        <label className="voice-setting"><span>Animation intensity</span><select value={interfacePreferences.animationIntensity} onChange={(event) => updateInterfacePreferences({ animationIntensity: event.target.value as JarvisInterfacePreferences["animationIntensity"] })}><option value="low">Quiet</option><option value="balanced">Balanced</option><option value="high">Expressive</option></select></label>
+        <label className="voice-setting"><span>AI core style</span><select value={interfacePreferences.coreStyle} onChange={(event) => updateInterfacePreferences({ coreStyle: event.target.value as JarvisInterfacePreferences["coreStyle"] })}><option value="orbital">Orbital</option><option value="minimal">Minimal</option></select></label>
+        <label className="voice-setting"><span>Layout density</span><select value={interfacePreferences.layout} onChange={(event) => updateInterfacePreferences({ layout: event.target.value as JarvisInterfacePreferences["layout"] })}><option value="immersive">Immersive</option><option value="compact">Compact</option></select></label>
+        <label className="voice-checkbox"><input type="checkbox" checked={interfacePreferences.adaptiveColors} onChange={(event) => updateInterfacePreferences({ adaptiveColors: event.target.checked })} /><span><strong>Adaptive mode colours</strong><small>Use a distinct theme for conversation, analysis, idle, creative, and execution states.</small></span></label>
+        <label className="voice-checkbox"><input type="checkbox" checked={interfacePreferences.showClock} onChange={(event) => updateInterfacePreferences({ showClock: event.target.checked })} /><span><strong>Show clock</strong><small>Display your configured local clock in the top bar.</small></span></label>
+        <label className="voice-checkbox"><input type="checkbox" checked={interfacePreferences.showSidebar} onChange={(event) => updateInterfacePreferences({ showSidebar: event.target.checked })} /><span><strong>Show navigation</strong><small>The top-bar menu can restore the sidebar when hidden.</small></span></label>
+        <label className="voice-checkbox"><input type="checkbox" checked={interfacePreferences.ambientEffects} onChange={(event) => updateInterfacePreferences({ ambientEffects: event.target.checked })} /><span><strong>Ambient lighting</strong><small>Use subtle background lighting; disable for lower visual activity.</small></span></label>
+        <label className="voice-checkbox"><input type="checkbox" checked={interfacePreferences.reducedMotion} onChange={(event) => updateInterfacePreferences({ reducedMotion: event.target.checked })} /><span><strong>Reduce motion</strong><small>Reduce animated transitions and core movement.</small></span></label>
+      </div>
+      <div className="voice-actions"><button className="primary-button" type="button" onClick={() => void saveInterfacePreferences()}>{account ? "Save preferences to account" : "Save preferences on device"}</button><span className="interface-save-status" role="status">{interfaceSaveStatus || (account ? "Changes are saved only after confirmation." : "Changes save automatically on this device.")}</span></div>
     </div>
     <form className="personal-pin-settings" onSubmit={changePersonalPin}>
       <div className="voice-settings-heading"><div><span className="heading-kicker">PERSONAL ACCESS / 07</span><h3>Change JARVIS PIN</h3></div></div>
@@ -2046,7 +3069,7 @@ function SettingsPanel({
       </div>
     </div>}
     <div className="voice-settings">
-      <div className="voice-settings-heading"><div><span className="heading-kicker">AUDIO / 05</span><h3>Voice preferences</h3></div><span className={`voice-capability ${stateClass(microphone)}`}>{microphone.toUpperCase()}</span></div>
+      <div className="voice-settings-heading"><div><span className="heading-kicker">VOICE & VISION / LOCAL DEVICE CONTROLS</span><h3>Voice and vision</h3></div><span className={`voice-capability ${stateClass(microphone)}`}>{microphone.toUpperCase()}</span></div>
       <div className="voice-settings-grid">
         <label className="voice-setting" htmlFor="voice-language">
           <span>Speech language</span>
@@ -2078,7 +3101,7 @@ function SettingsPanel({
         </label>
         <label className="voice-checkbox">
           <input type="checkbox" checked={voiceSettings.wakeWordEnabled} onChange={(event) => updateVoiceSettings({ wakeWordEnabled: event.target.checked })} />
-          <span><strong>Wake phrase listening</strong><small>Use browser speech recognition as a wake-word listener.</small></span>
+          <span><strong>Wake phrase listening</strong><small>Continuous wake requires the local openWakeWord service and an explicit microphone permission grant.</small></span>
         </label>
         <label className="voice-checkbox">
           <input type="checkbox" checked={voiceSettings.continuousConversation} onChange={(event) => updateVoiceSettings({ continuousConversation: event.target.checked })} />
@@ -2107,23 +3130,31 @@ function SettingsPanel({
           <span>Listening timeout: {Math.round(voiceSettings.listeningTimeoutMs / 1000)} seconds</span>
           <input id="listening-timeout" type="range" min="3000" max="60000" step="1000" value={voiceSettings.listeningTimeoutMs} onChange={(event) => updateVoiceSettings({ listeningTimeoutMs: Number(event.target.value) })} />
         </label>
-        <label className="voice-setting wake-phrase-setting" htmlFor="wake-phrase">
+        <div className="voice-setting wake-phrase-setting">
           <span>Wake phrase</span>
-          <input id="wake-phrase" maxLength={40} value={voiceSettings.wakeWord.phrase} onChange={(event) => updateVoiceSettings({ wakeWord: { phrase: event.target.value.trimStart().replace(/\s+/g, " ") } })} />
+          <strong>Hey JARVIS</strong>
+        </div>
+        <label className="voice-setting" htmlFor="wake-sensitivity">
+          <span>Wake sensitivity: {Math.round(voiceSettings.wakeSensitivity * 100)}%</span>
+          <input id="wake-sensitivity" type="range" min="0" max="1" step="0.05" value={voiceSettings.wakeSensitivity} onChange={(event) => updateVoiceSettings({ wakeSensitivity: Number(event.target.value) })} />
         </label>
       </div>
-      <div className="wake-word-notice"><span>WAKE WORD ENGINE: {import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "LOCAL OPENWAKEWORD" : "BROWSER RECOGNITION"}</span><p>{import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "Microphone PCM is sent only to the configured loopback local voice service for wake detection. Verify /health before use." : "This uses browser Speech Recognition, which may use an online browser service and is not guaranteed offline/local."} No AI/Ollama request is made for wake-phrase detection.</p></div>
+      <div className="wake-word-notice"><span>WAKE WORD STATUS: {localWakeStatus.toUpperCase()}</span><p>{localWakeActive ? "Microphone audio is being processed by the verified loopback openWakeWord service." : "Continuous browser-based wake recognition is disabled to avoid sending continuous microphone audio to a browser/cloud service."} Background operation is not guaranteed: this browser stops wake listening while the tab is hidden.</p></div>
+      <CameraPanel onStatusChange={onCameraStatusChange} />
+      <DesktopPanel />
       <div className="wake-word-notice">
         <span>VOICE CAPABILITY CHECK</span>
         <p>
           Recognition: {(window.SpeechRecognition || window.webkitSpeechRecognition) ? "available in this browser" : "unavailable; manual text input is the fallback"}.
           {" "}Speech synthesis: {(Reflect.get(window, "speechSynthesis") as SpeechSynthesis | undefined) ? "available" : "unavailable"}.
-          {" "}Offline/local wake-word: {import.meta.env.VITE_VOICE_WAKE_ENGINE === "local" ? "configured for the local openWakeWord runtime; actual readiness requires /health" : "not established"}.
+          {" "}Local wake-word service: {localWakeStatus}.
         </p>
       </div>
       <div className="voice-actions">
+        <button className="primary-button" type="button" onClick={() => void enableLocalWake()} disabled={localWakeActive}>{localWakeActive ? "Wake listening active" : "Enable local hands-free wake"}</button>
         <button className="primary-button" type="button" onClick={() => speakMessage("This is a preview of the selected JARVIS voice.")}>Preview voice</button>
         {isSpeaking && <button className="voice-stop-button" type="button" onClick={stopSpeaking}>Stop speaking</button>}
+        <button className="voice-stop-button" type="button" onClick={emergencyPrivacyShutdown}>Emergency microphone shutdown</button>
       </div>
     </div>
   </section>;

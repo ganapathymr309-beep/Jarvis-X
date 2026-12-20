@@ -38,6 +38,7 @@ async def load_models():
             os.getenv("WHISPER_MODEL", "base"),
             device=os.getenv("WHISPER_DEVICE", "cpu"),
             compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "int8"),
+            local_files_only=True,
         )
 
 
@@ -57,6 +58,8 @@ async def wake_socket(websocket: WebSocket):
         await websocket.close()
         return
     try:
+        threshold = float(websocket.query_params.get("threshold", os.getenv("WAKE_THRESHOLD", "0.5")))
+        threshold = max(0.0, min(1.0, threshold))
         while True:
             payload = await websocket.receive_bytes()
             if len(payload) % 2 != 0:
@@ -64,7 +67,7 @@ async def wake_socket(websocket: WebSocket):
             samples = np.asarray(struct.unpack(f"<{len(payload) // 2}h", payload), dtype=np.int16)
             predictions = wake_model.predict(samples.astype(np.float32))
             score = float(next((value for key, value in predictions.items() if "hey_jarvis" in key.lower()), 0.0))
-            if score >= float(os.getenv("WAKE_THRESHOLD", "0.5")):
+            if score >= threshold:
                 await websocket.send_json({"detected": True, "score": score})
     except (WebSocketDisconnect, RuntimeError):
         return

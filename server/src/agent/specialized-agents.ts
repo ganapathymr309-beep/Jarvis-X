@@ -24,7 +24,7 @@ const builtInDescriptors: AgentDescriptor[] = [
     id: "system",
     name: "System Agent",
     description: "Opens approved applications and provides safe access to explicitly approved local system resources.",
-    toolIds: ["file_search", "file_read", "get_current_time", "open_application", "close_application", "open_website"]
+    toolIds: ["file_search", "file_read", "open_file", "get_current_time", "open_application", "close_application", "open_website"]
   },
   {
     id: "memory",

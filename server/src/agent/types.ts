@@ -89,6 +89,7 @@ export type AgentTask = {
   id: string;
   sessionId: string;
   provider?: AIProviderId;
+  model?: string;
   conversationHistory?: ConversationMessage[];
   requestId?: string;
   request: string;
@@ -134,7 +135,8 @@ export interface AgentAI {
     requestScope?: string,
     provider?: AIProviderId,
     conversationHistory?: ConversationMessage[],
-    validatePlan?: AgentPlanValidator
+    validatePlan?: AgentPlanValidator,
+    model?: string
   ): Promise<AgentPlan>;
   generateTaskResponse(
     request: string,
@@ -142,14 +144,16 @@ export interface AgentAI {
     previousInteractionId?: string,
     requestScope?: string,
     provider?: AIProviderId,
-    conversationHistory?: ConversationMessage[]
+    conversationHistory?: ConversationMessage[],
+    model?: string
   ): Promise<{ reply: string; interactionId: string }>;
   generateArtifactContent(
     request: string,
     results: ToolExecutionContext["previousResults"],
     requestScope?: string,
     provider?: AIProviderId,
-    conversationHistory?: ConversationMessage[]
+    conversationHistory?: ConversationMessage[],
+    model?: string
   ): Promise<string>;
   searchWeb?(query: string, maxResults: number, requestScope?: string, provider?: AIProviderId): Promise<WebSearchResult>;
   researchWeb?(query: string, maxSources: number, requestScope?: string, provider?: AIProviderId): Promise<WebResearchResult>;

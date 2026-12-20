@@ -11,25 +11,27 @@ import type { MemoryStore } from "./agent/memory-store.js";
 import { FilePersonalDataStore } from "./agent/personal-data-store.js";
 import type { PersonalDataStore } from "./agent/personal-data-store.js";
 import { FileAgentTaskStore } from "./agent/store.js";
-import { artifactDirectory, createAgentToolRegistry } from "./agent/tools.js";
+import { artifactDirectory, createAgentToolRegistry, createToolContext } from "./agent/tools.js";
 import type { AgentAI, AgentPlanValidator, AIProviderId, ConversationMessage } from "./agent/types.js";
 import { config } from "./config.js";
 import { OpenRouterService, AIProviderError, type AIProvider } from "./openrouter-service.js";
 import { OllamaService } from "./ollama-service.js";
 import { SpecializedAgentRegistry } from "./agent/specialized-agents.js";
-import { routeModel, type ModelPreference } from "./model-router.js";
+import { routeModel, selectAssignedLocalModel, selectLocalModel, type ModelPreference } from "./model-router.js";
 import { createUsageStore } from "./usage-store-factory.js";
 import { AccountStoreError, sessionCookieName, type UserPreferences } from "./account-store.js";
 import { createAccountStore } from "./account-store-factory.js";
 import { executeDesktopAction, validateDesktopAction, type DesktopAction } from "./desktop-action-engine.js";
 import { getSystemMetrics } from "./system-metrics.js";
 import { isValidPin, PersonalAccessStore } from "./personal-access-store.js";
+import { createModelManagementStore, isModelRole, type ModelManagementStore, type ModelPreferences } from "./model-management-store.js";
 
 const chatRequestSchema = z.object({
   sessionId: z.string().trim().min(1).max(128),
   message: z.string().trim().min(1, "Message must not be empty.").max(12000),
   previousInteractionId: z.string().trim().min(1).max(256).optional(),
   requestId: z.string().uuid().optional(),
+  model: z.string().trim().min(1).max(200).optional(),
   provider: z.enum(["auto", "ollama", "openrouter"]).default(
     config.defaultAIProvider === "auto" ? "auto" : config.defaultAIProvider
   ),
@@ -55,6 +57,15 @@ const memoryReadQuerySchema = z.object({ sessionId: z.string().trim().min(1).max
 const memorySearchQuerySchema = memoryReadQuerySchema.extend({
   query: z.string().trim().min(2).max(200),
   limit: z.coerce.number().int().min(1).max(50).default(10)
+}).strict();
+const fileSearchRequestSchema = z.object({
+  query: z.string().trim().max(200).default(""),
+  extension: z.enum(["pdf", "docx", "xlsx", "pptx", "txt", "py", "js", "ts", "html", "css", "png", "jpg", "jpeg"]).optional(),
+  folderPath: z.string().trim().max(2048).optional(),
+  modifiedAfter: z.string().datetime({ offset: true }).optional(),
+  modifiedBefore: z.string().datetime({ offset: true }).optional(),
+  recentOnly: z.boolean().optional(),
+  maxResults: z.number().int().min(1).max(50).default(20)
 }).strict();
 const memoryWriteSchema = z.object({
   sessionId: z.string().trim().min(1).max(128),
@@ -87,6 +98,28 @@ const providerSettingsSchema = z.object({
   apiKey: z.string().trim().max(500).optional(),
   visionModel: z.string().trim().min(1).max(200).optional()
 }).strict();
+const ollamaModelPullSchema = z.object({
+  model: z.string().trim().min(1).max(200).regex(
+    /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/,
+    "Model name may contain only letters, numbers, dots, underscores, colons, slashes, and hyphens."
+  )
+}).strict();
+const ollamaModelNameSchema = z.string().trim().min(1).max(200).regex(
+  /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/,
+  "Model name may contain only letters, numbers, dots, underscores, colons, slashes, and hyphens."
+);
+const ollamaPullRequestSchema = z.object({
+  model: ollamaModelNameSchema,
+  confirmedEstimateBytes: z.number().int().positive(),
+  confirmed: z.literal(true)
+}).strict();
+const ollamaBenchmarkSchema = z.object({ confirmed: z.literal(true) }).strict();
+const ollamaPreferencesSchema = z.object({
+  defaultModel: ollamaModelNameSchema,
+  automaticRouting: z.boolean(),
+  keepAlive: z.enum(["0", "30s", "1m", "5m", "10m", "30m", "1h", "24h"]),
+  agentModels: z.record(z.string().refine(isModelRole), ollamaModelNameSchema)
+}).strict();
 
 export function createApp(
   openRouterService: AIProvider = new OpenRouterService(
@@ -99,14 +132,108 @@ export function createApp(
   injectedPersonalDataStore?: PersonalDataStore,
   injectedMemoryStore?: MemoryStore,
   ollamaService: AIProvider = new OllamaService(config.ollamaBaseUrl, config.ollamaModel, fetch, 300_000, console, config.ollamaVisionModel),
-  injectedPersonalAccessStore?: PersonalAccessStore
+  injectedPersonalAccessStore?: PersonalAccessStore,
+  injectedModelManagementStore?: ModelManagementStore
 ) {
   const app = express();
   const usageStore = createUsageStore();
   const accountStore = createAccountStore();
   const personalAccessStore = injectedPersonalAccessStore ?? new PersonalAccessStore();
+  const modelManagementStore = injectedModelManagementStore ?? createModelManagementStore(
+    ollamaService.model,
+    config.nodeEnv === "test" || Boolean(process.env.NODE_TEST_CONTEXT)
+  );
+  const modelPullJobs = new Map<string, {
+    model: string;
+    status: "running" | "completed" | "failed";
+    progress: { status: string; completed?: number; total?: number };
+    error?: string;
+    updatedAt: string;
+  }>();
+  const modelBenchmarkJobs = new Map<string, {
+    model: string;
+    status: "running" | "completed" | "failed" | "cancelled";
+    progress: { completed: number; total: number };
+    result?: unknown;
+    error?: string;
+    startedAt: string;
+    updatedAt: string;
+    controller: AbortController;
+  }>();
+  let activePullJob: string | undefined;
+  let pullStarting = false;
+  let activeBenchmarkJob: string | undefined;
+  let benchmarkStarting = false;
+
+  const selectOllamaModel = async (message: string, requestedModel?: string) => {
+    const preferences = modelManagementStore.getPreferences();
+    if (!ollamaService.listModels) {
+      if (requestedModel && requestedModel !== ollamaService.model) {
+        throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service cannot verify a manually selected model.", 503);
+      }
+      return {
+        model: ollamaService.model,
+        role: "assistant" as const,
+        reason: "The configured Ollama model was selected; installed-model discovery is unavailable.",
+        manuallySelected: Boolean(requestedModel)
+      };
+    }
+    const inventory = await ollamaService.listModels();
+    try {
+      const decision = selectLocalModel(message, inventory, preferences, requestedModel);
+      const metrics = await getSystemMetrics();
+      const availableMemory = metrics.memory.freeBytes + (metrics.gpu
+        ? Math.max(0, metrics.gpu.totalBytes - metrics.gpu.usedBytes)
+        : 0);
+      const requiredMemory = (model: (typeof inventory)[number]) => Math.ceil(model.sizeBytes * 1.25);
+      const requested = inventory.find((model) => model.name === decision.model);
+      if (!requested) throw new Error(`Selected Ollama model "${decision.model}" disappeared from the installed inventory.`);
+      if (requiredMemory(requested) <= availableMemory) return decision;
+      if (decision.manuallySelected) {
+        throw new AIProviderError(
+          "OLLAMA_INSUFFICIENT_MEMORY",
+          `The selected model's conservative runtime estimate (${(requiredMemory(requested) / 1024 ** 3).toFixed(1)} GiB) exceeds currently available RAM plus VRAM (${(availableMemory / 1024 ** 3).toFixed(1)} GiB).`,
+          409
+        );
+      }
+      const defaultModel = inventory.find((model) =>
+        (model.name === preferences.defaultModel || model.name === `${preferences.defaultModel}:latest`) &&
+        !model.capabilities?.includes("embedding") &&
+        requiredMemory(model) <= availableMemory
+      );
+      const compatible = defaultModel ?? inventory
+        .filter((model) => !model.capabilities?.includes("embedding") && requiredMemory(model) <= availableMemory)
+        .sort((left, right) => left.sizeBytes - right.sizeBytes)[0];
+      if (!compatible) {
+        throw new AIProviderError("OLLAMA_INSUFFICIENT_MEMORY", "No installed chat model fits the current conservative RAM/VRAM estimate.", 503);
+      }
+      return {
+        ...decision,
+        model: compatible.name,
+        reason: `${decision.reason} ${decision.model} did not fit current resource estimates; ${compatible.name} was selected instead. Actual CPU/GPU placement is controlled by Ollama.`
+      };
+    } catch (error) {
+      if (error instanceof AIProviderError) throw error;
+      throw new AIProviderError(
+        "OLLAMA_MODEL_UNAVAILABLE",
+        error instanceof Error ? error.message : "No compatible installed Ollama model is available.",
+        requestedModel ? 409 : 503
+      );
+    }
+  };
+
+  const ollamaForModel = (model: string, keepAlive: string) => {
+    if (!ollamaService.withModel) {
+      if (model === ollamaService.model) return ollamaService;
+      throw new AIProviderError("OLLAMA_MODEL_SELECTION_UNAVAILABLE", "The configured Ollama service cannot switch model per request.", 503);
+    }
+    return ollamaService.withModel(model, keepAlive);
+  };
   const allowedOrigins = new Set(config.frontendOrigins);
-  const agentAI = createAgentAIAdapter(() => openRouterService, () => ollamaService);
+  const agentAI = createAgentAIAdapter(() => openRouterService, () => ollamaService, (role, requestedModel) => {
+    const preferences = modelManagementStore.getPreferences();
+    return ollamaForModel(requestedModel ?? preferences.agentModels[role] ?? preferences.defaultModel, preferences.keepAlive);
+  });
   const personalDataStore = injectedPersonalDataStore ?? new FilePersonalDataStore();
   const memoryStore = injectedMemoryStore ?? new FileMemoryStore();
   const taskStore = new FileAgentTaskStore();
@@ -178,6 +305,55 @@ export function createApp(
       database: config.databaseUrl ? "postgresql" : "sqlite",
       environment: config.nodeEnv
     });
+  });
+
+  app.post("/api/files/search", async (request, response, next) => {
+      const parsed = fileSearchRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: { code: "INVALID_FILE_SEARCH", message: "The file search request is invalid." }
+        });
+        return;
+      }
+      try {
+        let directoryId: string | undefined;
+        if (parsed.data.folderPath) {
+          const requestedFolder = resolve(parsed.data.folderPath);
+          const index = config.approvedDirectories.findIndex((directory) =>
+            resolve(directory) === requestedFolder
+          );
+          if (index < 0) {
+            response.status(403).json({
+              error: { code: "FOLDER_NOT_APPROVED", message: "The selected folder is not approved." }
+            });
+            return;
+          }
+          directoryId = `approved-${index + 1}`;
+        }
+        const result = await agentTools.execute("file_search", {
+          query: parsed.data.query,
+          directoryId,
+          extension: parsed.data.extension,
+          modifiedAfter: parsed.data.modifiedAfter,
+          modifiedBefore: parsed.data.modifiedBefore,
+          recentOnly: parsed.data.recentOnly,
+          maxResults: parsed.data.maxResults
+        }, createToolContext("desktop-files", "desktop", "Desktop file search", []));
+        const searchResult = result as {
+          results: Array<{ directoryId: string; path: string }>;
+          [key: string]: unknown;
+        };
+        response.json({
+          ...searchResult,
+          results: searchResult.results.map((file) => {
+            const rootIndex = Number(file.directoryId.replace("approved-", "")) - 1;
+            const root = config.approvedDirectories[rootIndex];
+            return { ...file, fullPath: root ? resolve(root, file.path) : file.path };
+          })
+        });
+      } catch (error) {
+        next(error);
+      }
   });
 
   app.get("/api/csrf", (_request, response) => {
@@ -286,6 +462,7 @@ export function createApp(
       const reminders = remindersResult.status === "fulfilled" ? remindersResult.value : [];
       const memories = memoriesResult.status === "fulfilled" ? memoriesResult.value : [];
       const memoryCount = memoryCountResult.status === "fulfilled" ? memoryCountResult.value : undefined;
+      const localModelPreferences = modelManagementStore.getPreferences();
       response.json({
         backend: "Connected",
         defaultProvider: config.defaultAIProvider,
@@ -293,6 +470,7 @@ export function createApp(
           ollama: { status: ollamaHealth.status, model: ollamaService.model, ...(ollamaHealth.message ? { error: ollamaHealth.message } : {}) },
           openrouter: { status: openrouterHealth.status, model: openRouterService.model, ...(openrouterHealth.message ? { error: openrouterHealth.message } : {}) }
         },
+        localModelIntelligence: localModelPreferences,
         openrouter: {
           status: openrouterHealth.status,
           connected: openrouterHealth.status === "Connected",
@@ -355,6 +533,515 @@ export function createApp(
     }
   });
 
+  app.get("/api/ollama/models", async (_request, response, next) => {
+    try {
+      if (!ollamaService.listModels) {
+        throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service does not support model inventory.", 503);
+      }
+      const [models, loadedModels, usage, preferences] = await Promise.all([
+        ollamaService.listModels(),
+        ollamaService.listRunningModels?.() ?? Promise.resolve([]),
+        Promise.resolve(usageStore.summarize()),
+        Promise.resolve(modelManagementStore.getPreferences())
+      ]);
+      const usageSummary = await usage;
+      const loaded = new Map(loadedModels.map((model) => [model.name, model]));
+      const lastUsed = new Map<string, string>();
+      for (const record of usageSummary.recent ?? []) {
+        if (record.provider === "ollama" && typeof record.model === "string" && typeof record.timestamp === "string" && !lastUsed.has(record.model)) {
+          lastUsed.set(record.model, record.timestamp);
+        }
+      }
+      const enrichedModels = models.map((model) => {
+        const running = loaded.get(model.name) ?? loaded.get(`${model.name}:latest`);
+        return {
+          ...model,
+          loaded: Boolean(running),
+          ...(running?.sizeVramBytes !== undefined ? { sizeVramBytes: running.sizeVramBytes } : {}),
+          ...(running?.expiresAt ? { expiresAt: running.expiresAt } : {}),
+          ...(lastUsed.has(model.name) ? { lastUsedAt: lastUsed.get(model.name) } : {})
+        };
+      });
+      modelManagementStore.saveInventory(enrichedModels);
+      response.set("Cache-Control", "no-store");
+      response.json({
+        status: "Connected",
+        activeModel: ollamaService.model,
+        activeModelAvailable: models.some((model) => model.name === ollamaService.model || model.name === `${ollamaService.model}:latest`),
+        defaultModel: preferences.defaultModel,
+        loadedModels,
+        models: enrichedModels,
+        unavailableModels: modelManagementStore.trackedModels().filter((model) => !model.available),
+        preferences,
+        benchmarks: modelManagementStore.latestBenchmarks(),
+        recommendations: [
+          { model: "llama3.2:3b", type: "General AI" },
+          { model: "qwen2.5:3b", type: "General AI" },
+          { model: "phi3.5", type: "General AI" },
+          { model: "gemma2:2b", type: "General AI" },
+          { model: "qwen2.5-coder:3b", type: "Programming" },
+          { model: "nomic-embed-text", type: "Knowledge retrieval / embeddings" }
+        ]
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/ollama/models/preflight", async (request, response, next) => {
+    const parsed = ollamaModelPullSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_OLLAMA_MODEL", message: parsed.error.issues[0]?.message ?? "Invalid Ollama model name." } });
+      return;
+    }
+    try {
+      if (!ollamaService.listModels || !ollamaService.estimateRegistryModelSize) {
+        throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service cannot estimate model downloads.", 503);
+      }
+      const installed = await ollamaService.listModels();
+      const alreadyInstalled = installed.find((item) => item.name === parsed.data.model || item.name === `${parsed.data.model}:latest`);
+      const estimatedSizeBytes = alreadyInstalled?.sizeBytes ?? await ollamaService.estimateRegistryModelSize(parsed.data.model);
+      const metrics = await getSystemMetrics();
+      const freeVramBytes = metrics.gpu ? Math.max(0, metrics.gpu.totalBytes - metrics.gpu.usedBytes) : 0;
+      const estimatedRuntimeBytes = Math.ceil(estimatedSizeBytes * 1.25);
+      const availableMemoryBytes = metrics.memory.freeBytes + freeVramBytes;
+      const diskFreeBytes = metrics.modelStorage?.freeBytes;
+      response.set("Cache-Control", "no-store");
+      response.json({
+        model: parsed.data.model,
+        installed: Boolean(alreadyInstalled),
+        estimatedSizeBytes,
+        sizeSource: alreadyInstalled ? "installed Ollama metadata" : "Ollama Registry manifest layer sizes",
+        resources: {
+          freeRamBytes: metrics.memory.freeBytes,
+          totalRamBytes: metrics.memory.totalBytes,
+          gpu: metrics.gpu,
+          freeVramBytes: metrics.gpu ? freeVramBytes : null,
+          diskDrive: metrics.modelStorage?.drive ?? null,
+          diskSource: metrics.modelStorage?.source ?? null,
+          diskFreeBytes: diskFreeBytes ?? null,
+          estimatedRuntimeBytes,
+          estimateNote: "Runtime memory is a conservative planning estimate (model size × 1.25), not an Ollama guarantee; context length and offload behavior affect actual use."
+        },
+        canDownload: Boolean(alreadyInstalled) || (diskFreeBytes !== undefined && diskFreeBytes >= estimatedSizeBytes),
+        canLoad: availableMemoryBytes >= estimatedRuntimeBytes,
+        cpuFallbackPossible: metrics.memory.freeBytes >= estimatedRuntimeBytes,
+        diskCheck: diskFreeBytes === undefined
+          ? "Ollama model-storage disk space could not be verified; download is blocked."
+          : diskFreeBytes >= estimatedSizeBytes
+            ? "Ollama model-storage drive has enough reported space."
+            : "Ollama model-storage drive does not have enough free space."
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/ollama/models/pull", async (request, response, next) => {
+    const parsed = ollamaPullRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({
+        error: { code: "INVALID_OLLAMA_MODEL", message: parsed.error.issues[0]?.message ?? "Invalid model download confirmation." }
+      });
+      return;
+    }
+    if (activePullJob || pullStarting) {
+      response.status(409).json({ error: { code: "OLLAMA_PULL_IN_PROGRESS", message: "Another model download is already running." } });
+      return;
+    }
+    pullStarting = true;
+    try {
+      if (!ollamaService.pullModel || !ollamaService.listModels || !ollamaService.estimateRegistryModelSize) {
+        throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service does not support model downloads.", 503);
+      }
+      const existing = await ollamaService.listModels();
+      if (existing.some((item) => item.name === parsed.data.model || item.name === `${parsed.data.model}:latest`)) {
+        response.status(409).json({ error: { code: "OLLAMA_MODEL_ALREADY_INSTALLED", message: `"${parsed.data.model}" is already installed.` } });
+        return;
+      }
+      const estimate = await ollamaService.estimateRegistryModelSize(parsed.data.model);
+      if (estimate !== parsed.data.confirmedEstimateBytes) {
+        response.status(409).json({ error: { code: "OLLAMA_ESTIMATE_CHANGED", message: "The registry download size changed. Review the updated preflight before confirming." } });
+        return;
+      }
+      const metrics = await getSystemMetrics();
+      if (!metrics.modelStorage || metrics.modelStorage.freeBytes < estimate) {
+        response.status(409).json({ error: { code: "OLLAMA_INSUFFICIENT_DISK", message: "Ollama model-storage disk space could not be verified or is below the estimated download size." } });
+        return;
+      }
+      const jobId = randomBytes(16).toString("hex");
+      const job = {
+        model: parsed.data.model,
+        status: "running" as const,
+        progress: { status: "Starting download" },
+        updatedAt: new Date().toISOString()
+      };
+      modelPullJobs.set(jobId, job);
+      activePullJob = jobId;
+      response.status(202).json({ jobId, model: parsed.data.model, status: job.status });
+      void ollamaService.pullModel(parsed.data.model, (progress) => {
+        modelPullJobs.set(jobId, { ...job, progress, updatedAt: new Date().toISOString() });
+      }).then(async () => {
+        if (ollamaService.listModels) {
+          const currentModels = await ollamaService.listModels();
+          modelManagementStore.saveInventory(currentModels);
+        }
+        modelPullJobs.set(jobId, {
+          ...job,
+          status: "completed",
+          progress: modelPullJobs.get(jobId)?.progress ?? { status: "success" },
+          updatedAt: new Date().toISOString()
+        });
+      }).catch((error: unknown) => {
+        modelPullJobs.set(jobId, {
+          ...job,
+          status: "failed",
+          error: error instanceof Error ? error.message : "The model download failed.",
+          updatedAt: new Date().toISOString()
+        });
+      }).finally(() => {
+        if (activePullJob === jobId) activePullJob = undefined;
+      });
+    } catch (error) {
+      next(error);
+    } finally {
+      pullStarting = false;
+    }
+  });
+
+  app.get("/api/ollama/models/pull/:jobId", (request, response) => {
+    const job = modelPullJobs.get(request.params.jobId);
+    if (!job) {
+      response.status(404).json({ error: { code: "OLLAMA_PULL_NOT_FOUND", message: "This model download job was not found." } });
+      return;
+    }
+    response.set("Cache-Control", "no-store").json(job);
+  });
+
+  app.get("/api/ollama/models/:model/info", async (request, response, next) => {
+    const parsed = ollamaModelNameSchema.safeParse(request.params.model);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_OLLAMA_MODEL", message: "Invalid Ollama model name." } });
+      return;
+    }
+    try {
+      if (!ollamaService.showModel) throw new AIProviderError("OLLAMA_MODEL_INFO_UNAVAILABLE", "Model information is not supported by this Ollama service.", 503);
+      response.set("Cache-Control", "no-store").json(await ollamaService.showModel(parsed.data));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/ollama/models/:model/benchmark", async (request, response, next) => {
+    const parsedModel = ollamaModelNameSchema.safeParse(request.params.model);
+    const parsedBody = ollamaBenchmarkSchema.safeParse(request.body);
+    if (!parsedModel.success || !parsedBody.success) {
+      response.status(400).json({ error: { code: "INVALID_OLLAMA_BENCHMARK", message: "Invalid model benchmark request." } });
+      return;
+    }
+    if (activeBenchmarkJob || benchmarkStarting) {
+      response.status(409).json({ error: { code: "OLLAMA_BENCHMARK_IN_PROGRESS", message: "Another model benchmark is already running." } });
+      return;
+    }
+    benchmarkStarting = true;
+    try {
+      if (!ollamaService.listModels || !ollamaService.listRunningModels || !ollamaService.benchmarkModel) {
+        throw new AIProviderError("OLLAMA_BENCHMARK_UNAVAILABLE", "The configured Ollama service does not support model benchmarks.", 503);
+      }
+      const model = parsedModel.data;
+      const [models, running] = await Promise.all([ollamaService.listModels(), ollamaService.listRunningModels()]);
+      const installed = models.find((item) => item.name === model || item.name === `${model}:latest`);
+      if (!installed) {
+        response.status(404).json({ error: { code: "OLLAMA_MODEL_UNAVAILABLE", message: `Model "${model}" is not installed.` } });
+        return;
+      }
+      if (installed.capabilities?.includes("embedding")) {
+        response.status(409).json({ error: { code: "OLLAMA_EMBEDDING_MODEL_NOT_CHAT", message: `"${model}" is an embedding model and cannot run chat benchmarks.` } });
+        return;
+      }
+      const competing = running.filter((item) => item.name !== model && item.name !== `${model}:latest`);
+      if (competing.length) {
+        response.status(409).json({ error: { code: "OLLAMA_OTHER_MODELS_LOADED", message: `Unload other model processes before benchmarking: ${competing.map((item) => item.name).join(", ")}.` } });
+        return;
+      }
+      const before = await getSystemMetrics();
+      const freeVram = before.gpu ? Math.max(0, before.gpu.totalBytes - before.gpu.usedBytes) : 0;
+      const runtimeEstimateBytes = Math.ceil(installed.sizeBytes * 1.25);
+      if (before.memory.freeBytes + freeVram < runtimeEstimateBytes) {
+        response.status(409).json({
+          error: {
+            code: "OLLAMA_INSUFFICIENT_MEMORY",
+            message: "Current RAM plus VRAM is below the conservative benchmark loading estimate.",
+            resources: { freeRamBytes: before.memory.freeBytes, freeVramBytes: before.gpu ? freeVram : null, runtimeEstimateBytes }
+          }
+        });
+        return;
+      }
+      const keepAlive = modelManagementStore.getPreferences().keepAlive;
+      const selected = ollamaService.withModel?.(model, keepAlive) ?? (model === ollamaService.model ? ollamaService : undefined);
+      const benchmarkModel = selected?.benchmarkModel;
+      const loadModel = selected?.loadModel;
+      const unloadModel = selected?.unloadModel;
+      const listRunningModels = ollamaService.listRunningModels;
+      if (!selected || !benchmarkModel || !listRunningModels) {
+        throw new AIProviderError("OLLAMA_BENCHMARK_UNAVAILABLE", "Model-specific benchmark execution is unavailable.", 503);
+      }
+      const modelWasAlreadyLoaded = running.some((item) => item.name === model || item.name === `${model}:latest`);
+      if (!modelWasAlreadyLoaded && (!loadModel || !unloadModel)) {
+        throw new AIProviderError("OLLAMA_BENCHMARK_UNAVAILABLE", "The selected Ollama service cannot safely load and release the model for benchmarking.", 503);
+      }
+      const jobId = randomBytes(16).toString("hex");
+      const controller = new AbortController();
+      const startedAt = new Date().toISOString();
+      const job = {
+        model,
+        status: "running" as const,
+        progress: { completed: 0, total: 9 },
+        startedAt,
+        updatedAt: startedAt,
+        controller
+      };
+      modelBenchmarkJobs.set(jobId, job);
+      activeBenchmarkJob = jobId;
+      response.status(202).set("Cache-Control", "no-store").json({ jobId, model, status: job.status, progress: job.progress });
+
+      void (async () => {
+        let sampling = false;
+        let samplingError: string | undefined;
+        const peaks = {
+          cpuPercent: before.cpu.usagePercent,
+          ramUsedBytes: before.memory.usedBytes,
+          gpuMemoryUsedBytes: before.gpu?.usedBytes ?? null,
+          gpuComputePercent: before.gpu?.computePercent ?? null
+        };
+        const sample = async () => {
+          if (sampling) return;
+          sampling = true;
+          try {
+            const current = await getSystemMetrics();
+            peaks.cpuPercent = Math.max(peaks.cpuPercent, current.cpu.usagePercent);
+            peaks.ramUsedBytes = Math.max(peaks.ramUsedBytes, current.memory.usedBytes);
+            if (current.gpu) {
+              peaks.gpuMemoryUsedBytes = Math.max(peaks.gpuMemoryUsedBytes ?? 0, current.gpu.usedBytes);
+              if (current.gpu.computePercent !== null) {
+                peaks.gpuComputePercent = Math.max(peaks.gpuComputePercent ?? 0, current.gpu.computePercent);
+              }
+            }
+          } catch (error) {
+            samplingError = error instanceof Error ? error.message : "System resource sampling failed.";
+          } finally {
+            sampling = false;
+          }
+        };
+        const sampler = setInterval(() => { void sample(); }, 1000);
+        let modelLoadRequestMs: number | null = null;
+        let modelLoadedByBenchmark = false;
+        try {
+          if (!modelWasAlreadyLoaded) {
+            if (!loadModel) throw new AIProviderError("OLLAMA_MODEL_LOAD_UNAVAILABLE", "Ollama model loading is unavailable.", 503);
+            const loadStartedAt = Date.now();
+            await loadModel.call(selected, model, keepAlive);
+            modelLoadRequestMs = Date.now() - loadStartedAt;
+            modelLoadedByBenchmark = true;
+          }
+          const result = await benchmarkModel.call(selected, (completed, total) => {
+            const currentJob = modelBenchmarkJobs.get(jobId);
+            if (!currentJob) return;
+            modelBenchmarkJobs.set(jobId, {
+              ...currentJob,
+              progress: { completed, total },
+              updatedAt: new Date().toISOString()
+            });
+          }, controller.signal);
+          if (modelLoadedByBenchmark && unloadModel) {
+            await unloadModel.call(selected, model);
+            const remainingModels = await listRunningModels.call(ollamaService);
+            if (remainingModels.some((item) => item.name === model || item.name === `${model}:latest`)) {
+              throw new AIProviderError("OLLAMA_MODEL_UNLOAD_FAILED", `Ollama still reports "${model}" as loaded after benchmark cleanup.`, 502);
+            }
+            modelLoadedByBenchmark = false;
+          }
+          await sample();
+          const after = await getSystemMetrics();
+          const benchmark = {
+            ...result,
+            modelLoad: {
+              alreadyLoaded: modelWasAlreadyLoaded,
+              requestMs: modelLoadRequestMs,
+              note: "The measured load request includes Ollama's process verification; it is not isolated weight-read time."
+            },
+            resources: {
+              before: { cpuPercent: before.cpu.usagePercent, ramUsedBytes: before.memory.usedBytes, gpu: before.gpu },
+              peak: peaks,
+              after: { cpuPercent: after.cpu.usagePercent, ramUsedBytes: after.memory.usedBytes, gpu: after.gpu },
+              samplingError,
+              runtimeEstimateBytes,
+              estimateNote: "Runtime estimate is model file size × 1.25. CPU/RAM/GPU figures are system-wide; GPU compute and VRAM are captured only when nvidia-smi reports them."
+            }
+          };
+          modelManagementStore.recordBenchmark(model, benchmark);
+          const currentJob = modelBenchmarkJobs.get(jobId);
+          if (currentJob) modelBenchmarkJobs.set(jobId, {
+            ...currentJob,
+            status: result.cancelled ? "cancelled" : "completed",
+            progress: { completed: result.tests.length, total: result.total },
+            result: benchmark,
+            updatedAt: new Date().toISOString()
+          });
+        } catch (error) {
+          const currentJob = modelBenchmarkJobs.get(jobId);
+          if (currentJob) modelBenchmarkJobs.set(jobId, {
+            ...currentJob,
+            status: controller.signal.aborted ? "cancelled" : "failed",
+            error: error instanceof Error ? error.message : "Model benchmark failed.",
+            updatedAt: new Date().toISOString()
+          });
+        } finally {
+          if (modelLoadedByBenchmark && unloadModel) {
+            try {
+              await unloadModel.call(selected, model);
+            } catch (error) {
+              const currentJob = modelBenchmarkJobs.get(jobId);
+              if (currentJob) modelBenchmarkJobs.set(jobId, {
+                ...currentJob,
+                error: `${currentJob.error ? `${currentJob.error} ` : ""}Benchmark model cleanup failed: ${error instanceof Error ? error.message : "unknown error"}`,
+                updatedAt: new Date().toISOString()
+              });
+            }
+          }
+          clearInterval(sampler);
+          if (activeBenchmarkJob === jobId) activeBenchmarkJob = undefined;
+        }
+      })();
+    } catch (error) {
+      next(error);
+    } finally {
+      benchmarkStarting = false;
+    }
+  });
+
+  app.get("/api/ollama/benchmarks/:jobId", (request, response) => {
+    const job = modelBenchmarkJobs.get(request.params.jobId);
+    if (!job) {
+      response.status(404).json({ error: { code: "OLLAMA_BENCHMARK_NOT_FOUND", message: "This benchmark job was not found." } });
+      return;
+    }
+    const { controller: _controller, ...publicJob } = job;
+    response.set("Cache-Control", "no-store").json({ jobId: request.params.jobId, ...publicJob });
+  });
+
+  app.post("/api/ollama/benchmarks/:jobId/cancel", (request, response) => {
+    const job = modelBenchmarkJobs.get(request.params.jobId);
+    if (!job) {
+      response.status(404).json({ error: { code: "OLLAMA_BENCHMARK_NOT_FOUND", message: "This benchmark job was not found." } });
+      return;
+    }
+    if (job.status !== "running") {
+      response.status(409).json({ error: { code: "OLLAMA_BENCHMARK_NOT_RUNNING", message: "This benchmark is no longer running." } });
+      return;
+    }
+    job.controller.abort();
+    job.updatedAt = new Date().toISOString();
+    response.status(202).json({ jobId: request.params.jobId, status: "cancelling" });
+  });
+
+  app.post("/api/ollama/preferences", async (request, response, next) => {
+    const parsed = ollamaPreferencesSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ error: { code: "INVALID_OLLAMA_PREFERENCES", message: parsed.error.issues[0]?.message ?? "Invalid model preferences." } });
+      return;
+    }
+    try {
+      const models = await ollamaService.listModels?.();
+      if (!models?.some((model) => model.name === parsed.data.defaultModel || model.name === `${parsed.data.defaultModel}:latest`)) {
+        response.status(409).json({ error: { code: "OLLAMA_DEFAULT_MODEL_UNAVAILABLE", message: `Default model "${parsed.data.defaultModel}" is not installed.` } });
+        return;
+      }
+      const preferences = modelManagementStore.savePreferences(parsed.data as ModelPreferences);
+      response.json({ status: "Saved", preferences });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/ollama/models/:model/:action", async (request, response, next) => {
+    const parsedModel = ollamaModelNameSchema.safeParse(request.params.model);
+    const action = request.params.action;
+    if (!parsedModel.success || !["load", "unload", "delete"].includes(action)) {
+      response.status(400).json({ error: { code: "INVALID_OLLAMA_MODEL_ACTION", message: "Invalid model action." } });
+      return;
+    }
+    try {
+      if (!ollamaService.listModels || !ollamaService.listRunningModels) {
+        throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service does not support model management.", 503);
+      }
+      const model = parsedModel.data;
+      const [models, running] = await Promise.all([ollamaService.listModels(), ollamaService.listRunningModels()]);
+      const installed = models.some((item) => item.name === model || item.name === `${model}:latest`);
+      const loaded = running.some((item) => item.name === model || item.name === `${model}:latest`);
+      if (action !== "unload" && !installed) {
+        response.status(404).json({ error: { code: "OLLAMA_MODEL_UNAVAILABLE", message: `Model "${model}" is not installed.` } });
+        return;
+      }
+      if (action === "load") {
+        if (loaded) {
+          response.json({ status: "Loaded", model, verified: true });
+          return;
+        }
+        const otherLoaded = running.filter((item) => item.name !== model && item.name !== `${model}:latest`);
+        if (otherLoaded.length) {
+          response.status(409).json({ error: { code: "OLLAMA_OTHER_MODELS_LOADED", message: `Unload other model processes first: ${otherLoaded.map((item) => item.name).join(", ")}.` } });
+          return;
+        }
+        const item = models.find((entry) => entry.name === model || entry.name === `${model}:latest`)!;
+        const metrics = await getSystemMetrics();
+        const freeVram = metrics.gpu ? Math.max(0, metrics.gpu.totalBytes - metrics.gpu.usedBytes) : 0;
+        if (metrics.memory.freeBytes + freeVram < Math.ceil(item.sizeBytes * 1.25)) {
+          response.status(409).json({ error: { code: "OLLAMA_INSUFFICIENT_MEMORY", message: "Available RAM plus VRAM is below the conservative model loading estimate. Free resources first." } });
+          return;
+        }
+        if (!ollamaService.loadModel) throw new AIProviderError("OLLAMA_MODEL_LOAD_UNAVAILABLE", "Model loading is not supported by this Ollama service.", 503);
+        const preferences = modelManagementStore.getPreferences();
+        await ollamaService.loadModel(model, preferences.keepAlive);
+        const afterLoad = await ollamaService.listRunningModels();
+        if (!afterLoad.some((item) => item.name === model || item.name === `${model}:latest`)) {
+          throw new AIProviderError("OLLAMA_MODEL_LOAD_FAILED", `Ollama did not report "${model}" as loaded after the load request.`, 502);
+        }
+        response.json({ status: "Loaded", model, verified: true });
+        return;
+      }
+      if (action === "unload") {
+        if (!loaded) {
+          response.status(409).json({ error: { code: "OLLAMA_MODEL_NOT_LOADED", message: `Model "${model}" is not currently loaded.` } });
+          return;
+        }
+        if (!ollamaService.unloadModel) throw new AIProviderError("OLLAMA_MODEL_UNLOAD_UNAVAILABLE", "Model unloading is not supported by this Ollama service.", 503);
+        await ollamaService.unloadModel(model);
+        const remaining = await ollamaService.listRunningModels();
+        if (remaining.some((item) => item.name === model || item.name === `${model}:latest`)) {
+          throw new AIProviderError("OLLAMA_MODEL_UNLOAD_FAILED", `Ollama still reports "${model}" as loaded.`, 502);
+        }
+        response.json({ status: "Unloaded", model, verified: true });
+        return;
+      }
+      const preferences = modelManagementStore.getPreferences();
+      if (model === "llama3.2:3b" || model === "llama3.2:latest" ||
+          model === preferences.defaultModel || loaded) {
+        response.status(409).json({ error: { code: "OLLAMA_MODEL_PROTECTED", message: "The Llama 3.2 3B model, current default, and loaded models cannot be removed. Change the default and unload a model first." } });
+        return;
+      }
+      if (!ollamaService.deleteModel) throw new AIProviderError("OLLAMA_MODEL_DELETE_UNAVAILABLE", "Model removal is not supported by this Ollama service.", 503);
+      await ollamaService.deleteModel(model);
+      const remaining = await ollamaService.listModels();
+      if (remaining.some((item) => item.name === model || item.name === `${model}:latest`)) {
+        throw new AIProviderError("OLLAMA_MODEL_DELETE_FAILED", `Ollama still reports "${model}" as installed after removal.`, 502);
+      }
+      response.json({ status: "Removed", model, verified: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post("/api/providers/settings", async (request, response, next) => {
     const parsed = providerSettingsSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -367,6 +1054,12 @@ export function createApp(
         openRouterService = new OpenRouterService(settings.apiKey || config.openrouterApiKey, settings.model, settings.model, settings.baseUrl);
       } else {
         ollamaService = new OllamaService(settings.baseUrl, settings.model, fetch, 300_000, console, settings.visionModel || config.ollamaVisionModel);
+        const preferences = modelManagementStore.getPreferences();
+        modelManagementStore.savePreferences({
+          ...preferences,
+          defaultModel: settings.model,
+          agentModels: { ...preferences.agentModels, assistant: settings.model }
+        });
       }
       response.json({
         provider: settings.provider,
@@ -388,9 +1081,30 @@ export function createApp(
     }
     try {
       const settings = parsed.data;
-      const service: AIProvider = settings.provider === "openrouter"
-        ? new OpenRouterService(settings.apiKey || config.openrouterApiKey, settings.model, settings.model, settings.baseUrl)
-        : new OllamaService(settings.baseUrl, settings.model, fetch, 300_000, console, settings.visionModel || config.ollamaVisionModel);
+      if (settings.provider === "openrouter") {
+        const verification = await new OpenRouterService(
+          settings.apiKey || config.openrouterApiKey,
+          settings.model,
+          settings.model,
+          settings.baseUrl
+        ).verifyConnection();
+        const httpStatus = verification.status === "Connected" ? 200
+          : verification.status === "Invalid credentials" ? 401
+          : verification.status === "Quota exhausted" ? 402
+          : verification.status === "Rate limited" ? 429
+          : verification.status === "Model unavailable" ? 409
+          : 503;
+        response.status(httpStatus).json(verification);
+        return;
+      }
+      const service: AIProvider = new OllamaService(
+        settings.baseUrl,
+        settings.model,
+        fetch,
+        300_000,
+        console,
+        settings.visionModel || config.ollamaVisionModel
+      );
       if (!service.configured) {
         response.status(503).json({ provider: settings.provider, status: "Disconnected", message: `${settings.provider} is not configured.` });
         return;
@@ -617,10 +1331,11 @@ export function createApp(
       return;
     }
     const parsed = z.object({
-      action: z.enum(["open_app", "close_app", "open_url", "open_folder", "open_contact_chat"]),
+      action: z.enum(["open_app", "close_app", "open_url", "open_folder", "open_file", "open_contact_chat"]),
       applicationId: z.string().max(40).optional(),
       url: z.string().max(2048).optional(),
       folder: z.string().max(2048).optional(),
+      filePath: z.string().max(2048).optional(),
       phone: z.string().max(16).optional(),
       browserId: z.enum(["chrome", "edge"]).optional()
     }).strict().safeParse(request.body);
@@ -628,12 +1343,12 @@ export function createApp(
       response.status(400).json({ error: { code: "INVALID_DESKTOP_ACTION", message: "The desktop action is invalid." } });
       return;
     }
-    if (!validateDesktopAction(parsed.data as DesktopAction)) {
+    if (!validateDesktopAction(parsed.data as DesktopAction, config.approvedDirectories)) {
       response.status(400).json({ error: { code: "DESKTOP_ACTION_NOT_ALLOWED", message: "This action is not in the approved desktop capability registry." } });
       return;
     }
     try {
-      const result = await executeDesktopAction(parsed.data as DesktopAction);
+      const result = await executeDesktopAction(parsed.data as DesktopAction, config.approvedDirectories);
       response.status(result.succeeded ? 200 : 502).json({ result, device: { id: device.id, name: device.deviceName } });
     } catch (error) { next(error); }
   });
@@ -787,7 +1502,19 @@ export function createApp(
     } else {
       providerId = preference;
     }
-    const service = getProviderService(providerId, openRouterService, ollamaService);
+    let modelDecision: Awaited<ReturnType<typeof selectOllamaModel>> | undefined;
+    try {
+      if (providerId === "ollama") {
+        modelDecision = await selectOllamaModel(parsedRequest.data.message, parsedRequest.data.model);
+      }
+    } catch (error) {
+      next(error);
+      return;
+    }
+    const keepAlive = modelManagementStore.getPreferences().keepAlive;
+    const service = providerId === "ollama" && modelDecision
+      ? ollamaForModel(modelDecision.model, keepAlive)
+      : getProviderService(providerId, openRouterService, ollamaService);
     if (!service.configured) {
       next(providerNotConfigured(providerId));
       return;
@@ -798,6 +1525,7 @@ export function createApp(
     response.flushHeaders();
     const abortController = new AbortController();
     request.on("aborted", () => abortController.abort());
+    const startedAt = Date.now();
     try {
       if (service.streamReply) {
         await service.streamReply(
@@ -812,7 +1540,25 @@ export function createApp(
         const result = await service.generateReply(parsedRequest.data.message, providerId === "openrouter" ? parsedRequest.data.previousInteractionId : undefined, parsedRequest.data.sessionId, parsedRequest.data.conversationHistory);
         response.write(`data: ${JSON.stringify({ chunk: result.reply })}\n\n`);
       }
-      response.write(`data: ${JSON.stringify({ done: true, provider: providerId })}\n\n`);
+      response.write(`data: ${JSON.stringify({
+        done: true,
+        provider: providerId,
+        model: service.model,
+        ...(modelDecision ? { modelRouting: { mode: parsedRequest.data.model ? "manual" : "automatic", reason: modelDecision.reason, role: modelDecision.role } } : {})
+      })}\n\n`);
+      usageStore.record({
+        sessionId: parsedRequest.data.sessionId,
+        provider: providerId,
+        model: service.model,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedTokensAvoided: 0,
+        estimatedCostUsd: 0,
+        latencyMs: Date.now() - startedAt,
+        routingReason: modelDecision?.reason ?? `${providerId} was explicitly selected.`,
+        status: "succeeded",
+        timestamp: new Date().toISOString()
+      });
       response.end();
     } catch (error) {
       if (!response.writableEnded) {
@@ -867,7 +1613,13 @@ export function createApp(
     const startedAt = Date.now();
     try {
       let activeDecision = decision;
-      let selectedProvider = getProviderService(activeDecision.provider, openRouterService, ollamaService);
+      let modelDecision = activeDecision.provider === "ollama"
+        ? await selectOllamaModel(parsedRequest.data.message, parsedRequest.data.model)
+        : undefined;
+      const keepAlive = modelManagementStore.getPreferences().keepAlive;
+      let selectedProvider = activeDecision.provider === "ollama" && modelDecision
+        ? ollamaForModel(modelDecision.model, keepAlive)
+        : getProviderService(activeDecision.provider, openRouterService, ollamaService);
       if (!selectedProvider.configured) {
         throw providerNotConfigured(activeDecision.provider);
       }
@@ -884,12 +1636,21 @@ export function createApp(
         const fallbackProvider = config.fallbackAIProvider;
         const fallbackAvailable = fallbackProvider === "openrouter" ? openrouterAvailable : ollamaAvailable;
         if (fallbackProvider !== activeDecision.provider && fallbackAvailable) {
+          const fallbackModelDecision = fallbackProvider === "ollama"
+            ? await selectOllamaModel(parsedRequest.data.message)
+            : undefined;
           activeDecision = {
             provider: fallbackProvider,
             modelMode: activeDecision.modelMode,
             reason: `${selectedProvider.model} failed for this request; ${fallbackProvider} was used as configured fallback.`
           };
-          selectedProvider = getProviderService(fallbackProvider, openRouterService, ollamaService);
+          modelDecision = fallbackModelDecision;
+          if (fallbackModelDecision) {
+            activeDecision.reason += ` ${fallbackModelDecision.reason}`;
+          }
+          selectedProvider = fallbackProvider === "ollama" && fallbackModelDecision
+            ? ollamaForModel(fallbackModelDecision.model, keepAlive)
+            : getProviderService(fallbackProvider, openRouterService, ollamaService);
           providerResult = await selectedProvider.generateReply(
             parsedRequest.data.message,
             fallbackProvider === "openrouter" ? parsedRequest.data.previousInteractionId : undefined,
@@ -933,7 +1694,8 @@ export function createApp(
         provider: activeDecision.provider,
         routing: {
           mode: activeDecision.modelMode,
-          reason: activeDecision.reason
+          reason: activeDecision.reason,
+          ...(modelDecision ? { model: modelDecision.model, modelReason: modelDecision.reason, role: modelDecision.role } : {})
         }
       });
     } catch (error) {
@@ -1050,7 +1812,38 @@ export function createApp(
       if (!openRouterService.configured && !ollamaAvailable) {
         throw providerNotConfigured(preference === "openrouter" ? "openrouter" : "ollama");
       }
-      const selectedProvider = getProviderService(decision.provider, openRouterService, ollamaService);
+      let modelDecision: Awaited<ReturnType<typeof selectAssignedLocalModel>> | undefined;
+      if (decision.provider === "ollama") {
+        const modelPreferences = modelManagementStore.getPreferences();
+        if (ollamaService.listModels) {
+          try {
+            modelDecision = selectAssignedLocalModel(
+              "task_planning",
+              await ollamaService.listModels(),
+              modelPreferences,
+              parsed.data.model
+            );
+          } catch (error) {
+            throw new AIProviderError(
+              "OLLAMA_MODEL_UNAVAILABLE",
+              error instanceof Error ? error.message : "The task-planning model is not installed.",
+              parsed.data.model ? 409 : 503
+            );
+          }
+        } else if (parsed.data.model && parsed.data.model !== ollamaService.model) {
+          throw new AIProviderError("OLLAMA_MODEL_MANAGEMENT_UNAVAILABLE", "The configured Ollama service cannot verify the selected task model.", 503);
+        } else {
+          modelDecision = {
+            model: ollamaService.model,
+            role: "task_planning",
+            reason: "The configured task-planning model was selected; model discovery is unavailable.",
+            manuallySelected: Boolean(parsed.data.model)
+          };
+        }
+      }
+      const selectedProvider = decision.provider === "ollama" && modelDecision
+        ? ollamaForModel(modelDecision.model, modelManagementStore.getPreferences().keepAlive)
+        : getProviderService(decision.provider, openRouterService, ollamaService);
       if (!selectedProvider.configured) throw providerNotConfigured(decision.provider);
       const task = await agentEngine.startTask(
         parsed.data.sessionId,
@@ -1058,9 +1851,19 @@ export function createApp(
         parsed.data.previousInteractionId,
         parsed.data.requestId,
         decision.provider,
-        parsed.data.conversationHistory
+        parsed.data.conversationHistory,
+        modelDecision?.model
       );
-      response.status(202).json({ task: { ...task, provider: decision.provider, routing: { mode: decision.modelMode, reason: decision.reason } } });
+      response.status(202).json({ task: {
+        ...task,
+        provider: decision.provider,
+        ...(modelDecision ? { model: modelDecision.model } : {}),
+        routing: {
+          mode: decision.modelMode,
+          reason: decision.reason,
+          ...(modelDecision ? { model: modelDecision.model, modelReason: modelDecision.reason, role: modelDecision.role } : {})
+        }
+      } });
     } catch (error) {
       next(error);
     }
@@ -1357,16 +2160,23 @@ function providerNotConfigured(provider: AIProviderId) {
   );
 }
 
-function createAgentAIAdapter(openRouterProvider: () => AIProvider, ollamaProvider: () => AIProvider): AgentAI {
-  const providerService = (provider: AIProviderId = "ollama") => getProviderService(provider, openRouterProvider(), ollamaProvider());
+function createAgentAIAdapter(
+  openRouterProvider: () => AIProvider,
+  ollamaProvider: () => AIProvider,
+  ollamaAgentProvider: (role: "task_planning" | "assistant" | "document", model?: string) => AIProvider = () => ollamaProvider()
+): AgentAI {
+  const providerService = (provider: AIProviderId = "ollama", role?: "task_planning" | "assistant" | "document", model?: string) =>
+    provider === "ollama" && role
+      ? ollamaAgentProvider(role, model)
+      : getProviderService(provider, openRouterProvider(), ollamaProvider());
   const unsupported = (provider: AIProviderId, feature: string) => new AIProviderError(
     `${provider.toUpperCase()}_${feature.toUpperCase()}_UNAVAILABLE`,
     `${feature} is unavailable with ${provider}. Select OpenRouter before starting this task to use that capability.`,
     503
   );
   return {
-    planTask(request, tools, previousInteractionId, requestScope, provider = "ollama", conversationHistory, validatePlan?: AgentPlanValidator) {
-      const selected = providerService(provider);
+    planTask(request, tools, previousInteractionId, requestScope, provider = "ollama", conversationHistory, validatePlan?: AgentPlanValidator, model?: string) {
+      const selected = providerService(provider, "task_planning", model);
       if (!selected.planTask) throw unsupported(provider, "task planning");
       const availableTools = provider === "ollama"
         ? tools.filter((tool) => tool.id !== "web_search" && tool.id !== "web_research")
@@ -1387,13 +2197,13 @@ function createAgentAIAdapter(openRouterProvider: () => AIProvider, ollamaProvid
         return plan;
       });
     },
-    generateTaskResponse(request, results, previousInteractionId, requestScope, provider = "ollama", conversationHistory) {
-      const selected = providerService(provider);
+    generateTaskResponse(request, results, previousInteractionId, requestScope, provider = "ollama", conversationHistory, model) {
+      const selected = providerService(provider, "assistant", model);
       if (!selected.generateTaskResponse) throw unsupported(provider, "task responses");
       return selected.generateTaskResponse(request, results, provider === "openrouter" ? previousInteractionId : undefined, requestScope, provider, conversationHistory);
     },
-    generateArtifactContent(request, results, requestScope, provider = "ollama", conversationHistory) {
-      const selected = providerService(provider);
+    generateArtifactContent(request, results, requestScope, provider = "ollama", conversationHistory, model) {
+      const selected = providerService(provider, "document", model);
       if (!selected.generateArtifactContent) throw unsupported(provider, "artifact generation");
       return selected.generateArtifactContent(request, results, requestScope, provider, conversationHistory);
     },

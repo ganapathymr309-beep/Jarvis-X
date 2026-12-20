@@ -1,13 +1,31 @@
+import { isLoopbackServiceUrl } from "./config";
+
 export type LocalWakeDetector = {
   stop: () => void;
 };
+
+export function localVoiceHealthUrl(websocketUrl: string) {
+  if (!isLoopbackServiceUrl(websocketUrl, ["ws:", "wss:"])) {
+    throw new Error("Local wake-word service must use a loopback WebSocket URL.");
+  }
+  const url = new URL(websocketUrl);
+  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  url.pathname = "/health";
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
 
 export async function startLocalWakeDetector(
   websocketUrl: string,
   microphoneDeviceId: string,
   onDetected: () => void,
-  onError: (error: Error) => void = () => undefined
+  onError: (error: Error) => void = () => undefined,
+  sensitivity = 0.5
 ): Promise<LocalWakeDetector> {
+  if (!isLoopbackServiceUrl(websocketUrl, ["ws:", "wss:"])) {
+    throw new Error("Local wake-word audio may only be sent to a loopback service.");
+  }
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Microphone capture is unavailable.");
   if (!window.AudioContext) throw new Error("Offline wake audio processing is unavailable.");
 
@@ -19,7 +37,7 @@ export async function startLocalWakeDetector(
       autoGainControl: true
     }
   });
-  const context = new AudioContext();
+  let context: AudioContext | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
   let node: AudioWorkletNode | undefined;
   let socket: WebSocket | undefined;
@@ -31,7 +49,7 @@ export async function startLocalWakeDetector(
     node?.disconnect();
     source?.disconnect();
     stream.getTracks().forEach((track) => track.stop());
-    void context.close();
+    if (context && context.state !== "closed") void context.close();
   };
   const fail = (message: string) => {
     if (stopped) return;
@@ -40,12 +58,17 @@ export async function startLocalWakeDetector(
   };
 
   try {
+    context = new AudioContext();
+    await context.resume();
+    if (context.state !== "running") throw new Error("Browser audio processing did not enter the running state.");
     await context.audioWorklet.addModule("/local-wake-processor.js");
     source = context.createMediaStreamSource(stream);
     node = new AudioWorkletNode(context, "local-wake-processor", {
       processorOptions: { sampleRate: context.sampleRate }
     });
-    socket = new WebSocket(websocketUrl);
+    const socketUrl = new URL(websocketUrl);
+    socketUrl.searchParams.set("threshold", String(Math.max(0, Math.min(1, sensitivity))));
+    socket = new WebSocket(socketUrl);
     for (const track of stream.getTracks()) {
       track.addEventListener("ended", () => fail("Microphone disconnected while voice mode was active."), { once: true });
     }

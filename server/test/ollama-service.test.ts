@@ -59,7 +59,7 @@ test("Ollama planner keeps every supported tool and its policy metadata in compa
   assert.equal(plan.title, "Answer directly");
   assert.equal(plan.steps.length, 0);
   assert.equal(plan.response, "Ollama can run models locally.");
-  assert.equal(supportedTools.length, 16);
+  assert.equal(supportedTools.length, 17);
   assert.equal(requestBody?.model, "test-model");
   assert.equal(requestBody?.format, "json");
   assert.equal(requestBody?.stream, false);
@@ -69,7 +69,7 @@ test("Ollama planner keeps every supported tool and its policy metadata in compa
   const toolsLine = prompt.split("\n\n").find((line) => line.startsWith("Available tools (keys: "));
   assert.ok(toolsLine);
   const compactTools = JSON.parse(toolsLine.slice(toolsLine.lastIndexOf(": ") + 2)) as CompactTool[];
-  assert.equal(compactTools.length, 16);
+  assert.equal(compactTools.length, 17);
   assert.ok(JSON.stringify(compactTools).length < JSON.stringify(supportedTools).length);
 
   for (const source of supportedTools) {
@@ -135,6 +135,69 @@ test("Ollama planner rejects malformed plans and explicit output-limit truncatio
   await assert.rejects(
     truncated.planTask("Prepare a detailed plan.", []),
     (error: unknown) => error instanceof Error && "code" in error && error.code === "OLLAMA_PLAN_TRUNCATED"
+  );
+});
+
+test("Ollama model inventory reports installed model names, sizes, and modification times", async () => {
+  const ollama = new OllamaService("http://127.0.0.1:11434", "llama3.2:3b", async (input, init) => {
+    assert.equal(String(input), "http://127.0.0.1:11434/api/tags");
+    assert.equal(init?.method, "GET");
+    return new Response(JSON.stringify({
+      models: [{
+        name: "llama3.2:3b",
+        size: 2_000_000_000,
+        modified_at: "2026-01-02T03:04:05Z",
+        details: { family: "llama", parameter_size: "3.2B", quantization_level: "Q4_K_M" },
+        capabilities: ["completion"]
+      }]
+    }), { status: 200 });
+  });
+
+  assert.deepEqual(await ollama.listModels(), [{
+    name: "llama3.2:3b",
+    sizeBytes: 2_000_000_000,
+    modifiedAt: "2026-01-02T03:04:05Z",
+    details: { family: "llama", parameterSize: "3.2B", quantizationLevel: "Q4_K_M" },
+    capabilities: ["completion"]
+  }]);
+});
+
+test("Ollama running-model inventory reports actual VRAM and expiration metadata", async () => {
+  const ollama = new OllamaService("http://127.0.0.1:11434", "llama3.2:3b", async (input, init) => {
+    assert.equal(String(input), "http://127.0.0.1:11434/api/ps");
+    assert.equal(init?.method, "GET");
+    return new Response(JSON.stringify({
+      models: [{ name: "llama3.2:3b", size: 2_000_000_000, size_vram: 1_500_000_000, expires_at: "2026-01-02T04:04:05Z" }]
+    }), { status: 200 });
+  });
+
+  assert.deepEqual(await ollama.listRunningModels(), [{
+    name: "llama3.2:3b",
+    sizeBytes: 2_000_000_000,
+    loaded: true,
+    sizeVramBytes: 1_500_000_000,
+    expiresAt: "2026-01-02T04:04:05Z"
+  }]);
+});
+
+test("Ollama model download requires an explicit success status from the local service", async () => {
+  let requestBody: unknown;
+  const ollama = new OllamaService("http://127.0.0.1:11434", "llama3.2:3b", async (_input, init) => {
+    requestBody = JSON.parse(String(init?.body)) as unknown;
+    return new Response([
+      JSON.stringify({ status: "pulling manifest" }),
+      JSON.stringify({ status: "success" })
+    ].join("\n"), { status: 200 });
+  });
+
+  await ollama.pullModel("llama3.2:3b");
+  assert.deepEqual(requestBody, { name: "llama3.2:3b", stream: true });
+
+  const incomplete = new OllamaService("http://127.0.0.1:11434", "llama3.2:3b", async () =>
+    new Response(JSON.stringify({ status: "pulling manifest" }), { status: 200 }));
+  await assert.rejects(
+    incomplete.pullModel("llama3.2:3b"),
+    (error: unknown) => error instanceof Error && "code" in error && error.code === "OLLAMA_PULL_FAILED"
   );
 });
 

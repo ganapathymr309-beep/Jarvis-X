@@ -3,21 +3,25 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "dev:api": "tsx watch server/src/index.ts",
     "dev:full": "node scripts/dev-full.mjs",
     "voice:local": "python -m uvicorn server.python.local_voice_service:app --host 127.0.0.1 --port 8765",
     "voice:download": "python -c \"import openwakeword.utils as u; u.download_models(['hey_jarvis'])\"",
-    "build": "tsc -b && tsc --noEmit -p tsconfig.server.json && vite build",
+    "build": "tsc -b && tsc --noEmit -p tsconfig.server.json && npm run build:desktop && vite build",
+    "build:desktop": "tsc -p tsconfig.electron.json && tsc -p tsconfig.preload.json && node -e \"require('node:fs').copyFileSync('dist-electron/preload-cjs/preload.js', 'dist-electron/electron/preload.cjs')\"",
+    "desktop": "npm run build:desktop && electron .",
     "preview": "vite preview --host 127.0.0.1",
-    "test:api": "tsx --test server/test/app.test.ts server/test/ollama-service.test.ts server/test/openrouter-provider.test.ts server/test/account-store.test.ts server/test/personal-access-store.test.ts",
+    "test:api": "tsx --test server/test/app.test.ts server/test/ollama-service.test.ts server/test/model-management-store.test.ts server/test/openrouter-provider.test.ts server/test/account-store.test.ts server/test/personal-access-store.test.ts server/test/desktop-action-engine.test.ts server/test/file-service.test.ts server/test/application-registry.test.ts",
     "test:agent": "tsx --test server/test/agent-engine.test.ts",
     "test:core": "tsx --test server/test/openrouter-provider.test.ts server/test/account-store.test.ts",
-    "test:all": "npm run build && npm run test:api && npm run test:agent && npm run test:frontend",
+    "test:all": "npm run build && npm run test:api && npm run test:agent && npm run test:frontend && npm run test:desktop",
+    "test:desktop": "npm run build:desktop && tsx --test electron/test/file-search-ipc.test.ts",
     "test:accounts": "tsx --test server/test/account-store.test.ts",
     "test:openrouter": "tsx --test server/test/openrouter-provider.test.ts",
-    "test:frontend": "tsx --test server/test/frontend-stream.test.ts",
+    "test:frontend": "tsx --test server/test/frontend-stream.test.ts src/world-clock.test.ts src/jarvis-mode.test.ts",
     "typecheck": "tsc -b --pretty false && tsc --noEmit -p tsconfig.server.json",
     "lint": "tsc -b --pretty false && tsc --noEmit -p tsconfig.server.json",
     "migrate:postgres": "tsx server/src/migrate-postgres.ts",
@@ -26,6 +30,7 @@
     "companion:action": "tsx companion/jarvis-companion.ts action"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^0.10.22-rc.20250304",
     "@vitejs/plugin-react": "^4.3.4",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
@@ -33,6 +38,7 @@
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.6",
     "pg": "^8.23.1",
+    "playwright-core": "^1.57.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "typescript": "~5.7.2",
@@ -48,6 +54,7 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "concurrently": "^10.1.0",
+    "electron": "^45.8.2",
     "tsx": "^4.23.16"
   }
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolveApplicationIdFromName } from "../desktop-action-engine.js";
 import type { AgentTaskStore } from "./store.js";
 import { SpecializedAgentRegistry } from "./specialized-agents.js";
 import { ToolRegistry } from "./tool-registry.js";
@@ -57,7 +58,8 @@ export class AgentEngine {
     previousInteractionId?: string,
     requestId?: string,
     provider: AIProviderId = "ollama",
-    conversationHistory: ConversationMessage[] = []
+    conversationHistory: ConversationMessage[] = [],
+    model?: string
   ) {
     await this.ready;
     const normalizedRequest = normalizeRequest(request);
@@ -68,7 +70,8 @@ export class AgentEngine {
       if (requestMatch) {
         if (
           normalizeRequest(requestMatch.request) !== normalizedRequest ||
-          (requestMatch.provider ?? "openrouter") !== provider
+          (requestMatch.provider ?? "openrouter") !== provider ||
+          requestMatch.model !== model
         ) {
           throw new AgentEngineError("AGENT_REQUEST_ID_REUSED", "This request ID was already used for a different message or provider.", 409);
         }
@@ -79,6 +82,7 @@ export class AgentEngine {
     const existing = Array.from(this.tasks.values()).find((task) =>
       task.sessionId === sessionId &&
       (task.provider ?? "openrouter") === provider &&
+      task.model === model &&
       isActive(task.status) &&
       normalizeRequest(task.request) === normalizedRequest
     );
@@ -96,6 +100,7 @@ export class AgentEngine {
       id: this.makeId(),
       sessionId,
       provider,
+      ...(model ? { model } : {}),
       conversationHistory: conversationHistory.slice(-12).map((message) => ({
         ...message,
         content: message.content.slice(-1000)
@@ -430,7 +435,8 @@ export class AgentEngine {
             task.previousInteractionId,
             task.id,
             task.provider ?? "openrouter",
-            task.conversationHistory
+            task.conversationHistory,
+            task.model
           );
           if (!result.reply.trim() || !result.interactionId) {
             throw new Error("The conversational response could not be verified.");
@@ -457,7 +463,8 @@ export class AgentEngine {
             task.id,
             task.provider ?? "openrouter",
             task.conversationHistory,
-            (candidate) => this.validatePlan(candidate)
+            (candidate) => this.validatePlan(candidate),
+            task.model
           );
           this.applyPlan(task, plan);
           task.previousInteractionId = plan.interactionId ?? task.previousInteractionId;
@@ -607,7 +614,8 @@ export class AgentEngine {
         task.previousInteractionId,
         task.id,
         task.provider ?? "openrouter",
-        task.conversationHistory
+        task.conversationHistory,
+        task.model
       );
       if (!final.reply.trim() || !final.interactionId) throw new Error("The final response could not be verified.");
       if (await this.applyControlRequest(task)) return;
@@ -661,7 +669,8 @@ export class AgentEngine {
           task.previousInteractionId,
           task.id,
           provider,
-          task.conversationHistory
+          task.conversationHistory,
+          task.model
         );
         if (!response.reply.trim() || !response.interactionId) response = undefined;
       } catch (error) {
@@ -909,7 +918,10 @@ export function parseApplicationOpenRequest(request: string): { applicationId?: 
     discord: "discord",
     telegram: "telegram"
   };
-  return { applicationId: aliases[name], requestedName: name };
+  return {
+    applicationId: aliases[name] ?? resolveApplicationIdFromName(name),
+    requestedName: name
+  };
 }
 
 export function detectApplicationOpenRequest(request: string): string | undefined {

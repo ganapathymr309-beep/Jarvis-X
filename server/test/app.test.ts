@@ -44,9 +44,9 @@ async function withServer(
   agentEngine?: AgentEngine,
   personalDataStore?: InMemoryPersonalDataStore,
   memoryStore = new InMemoryMemoryStore(),
-  ollamaService?: AIProvider
+  ollamaService?: AIProvider,
+  personalAccessStore = new PersonalAccessStore(":memory:")
 ) {
-  const personalAccessStore = new PersonalAccessStore(":memory:");
   const app = createApp(openrouterService, agentEngine, personalDataStore, memoryStore, ollamaService, personalAccessStore);
   const server = app.listen(0);
   await once(server, "listening");
@@ -79,12 +79,37 @@ test("empty chat input is rejected before the OpenRouter service is called", asy
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId: "test-session", message: "   " })
     });
+
     const payload = await response.json() as { error: { code: string } };
 
     assert.equal(response.status, 400);
     assert.equal(payload.error.code, "INVALID_CHAT_REQUEST");
     assert.equal(serviceCalled, false);
   });
+
+});
+
+test("file search does not bypass the configured personal-access lock", async () => {
+  const accessStore = new PersonalAccessStore(":memory:");
+  accessStore.setup("1234");
+  await withServer(
+    new OpenRouterService(undefined, "openrouter-4-hydrogen"),
+    async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/files/search`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: "report" })
+      });
+      const payload = await response.json() as { error: { code: string } };
+      assert.equal(response.status, 423);
+      assert.equal(payload.error.code, "PERSONAL_ACCESS_LOCKED");
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    accessStore
+  );
 });
 
 test("missing OpenRouter configuration is reported as unavailable", async () => {
@@ -134,6 +159,108 @@ test("status endpoint reports provider connectivity, model availability, and ses
     assert.equal(status.memory.scope, "Session-scoped persistent SQLite memory");
     assert.equal(status.memory.savedCount, 0);
     assert.deepEqual(status.agents.map((agent) => agent.id), ["research", "productivity", "document", "system", "memory"]);
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("Ollama model management lists installed models and rejects unconfirmed pulls", async () => {
+  let pulledModel = "";
+  const ollamaService: AIProvider = {
+    model: "llama3.2:3b",
+    configured: true,
+    async listModels() {
+      return [{ name: "llama3.2:3b", sizeBytes: 2_000_000_000 }];
+    },
+    async pullModel(model) {
+      pulledModel = model;
+    },
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
+    const inventoryResponse = await fetch(`${baseUrl}/api/ollama/models`);
+    const inventory = await inventoryResponse.json() as {
+      status: string;
+      activeModel: string;
+      activeModelAvailable: boolean;
+      models: Array<{ name: string; sizeBytes: number; loaded: boolean }>;
+    };
+    assert.equal(inventoryResponse.status, 200);
+    assert.equal(inventory.status, "Connected");
+    assert.equal(inventory.activeModel, "llama3.2:3b");
+    assert.equal(inventory.activeModelAvailable, true);
+    assert.deepEqual(inventory.models, [{ name: "llama3.2:3b", sizeBytes: 2_000_000_000, loaded: false }]);
+
+    const invalidPull = await fetch(`${baseUrl}/api/ollama/models/pull`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "../llama3.2:3b" })
+    });
+    assert.equal(invalidPull.status, 400);
+    assert.equal(pulledModel, "");
+
+    const pullResponse = await fetch(`${baseUrl}/api/ollama/models/pull`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "llama3.2:3b" })
+    });
+    assert.equal(pullResponse.status, 400);
+    assert.equal(pulledModel, "");
+  }, undefined, undefined, undefined, ollamaService);
+});
+
+test("model benchmark jobs report genuine results and release models loaded for testing", async () => {
+  let loaded = false;
+  let loadCalls = 0;
+  let unloadCalls = 0;
+  let testCalls = 0;
+  const model = "benchmark-fixture:latest";
+  const ollamaService: AIProvider = {
+    model,
+    configured: true,
+    async listModels() { return [{ name: model, sizeBytes: 1_000_000, capabilities: ["completion"] }]; },
+    async listRunningModels() { return loaded ? [{ name: model, sizeBytes: 1_000_000, loaded: true }] : []; },
+    async loadModel() { loadCalls += 1; loaded = true; },
+    async unloadModel() { unloadCalls += 1; loaded = false; },
+    async benchmarkModel(onProgress) {
+      testCalls += 1;
+      onProgress?.(9, 9);
+      return {
+        model,
+        tests: Array.from({ length: 9 }, (_, index) => ({ id: `test-${index}`, passed: true, latencyMs: 12 })),
+        completed: 9,
+        total: 9,
+        consistency: true
+      };
+    },
+    async generateReply() { return { reply: "Unused.", interactionId: "unused" }; }
+  };
+  await withServer(new OpenRouterService(undefined, "openrouter-4-hydrogen"), async (baseUrl) => {
+    const startResponse = await fetch(`${baseUrl}/api/ollama/models/${encodeURIComponent(model)}/benchmark`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirmed: true })
+    });
+    const start = await startResponse.json() as { jobId: string; status: string };
+    assert.equal(startResponse.status, 202);
+    assert.equal(start.status, "running");
+
+    let status: Response;
+    let job: { jobId: string; status: string; result?: { completed?: number; tests?: unknown[] } };
+    const deadline = Date.now() + 10_000;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      status = await fetch(`${baseUrl}/api/ollama/benchmarks/${start.jobId}`);
+      job = await status.json() as typeof job;
+    } while (job.status === "running" && Date.now() < deadline);
+
+    assert.equal(status.status, 200);
+    assert.equal(job.jobId, start.jobId);
+    assert.equal(job.status, "completed");
+    assert.equal(job.result?.completed, 9);
+    assert.equal(job.result?.tests?.length, 9);
+    assert.equal(testCalls, 1);
+    assert.equal(loadCalls, 1);
+    assert.equal(unloadCalls, 1);
+    assert.equal(loaded, false);
   }, undefined, undefined, undefined, ollamaService);
 });
 
@@ -201,7 +328,13 @@ test("Ollama is the default and remains usable when OpenRouter quota is exhauste
       throw new AIProviderError("OPENROUTER_RATE_LIMITED", "OpenRouter quota exhausted.", 429);
     }
   };
-  const ollamaService = new OllamaService("http://127.0.0.1:11434", "mock-ollama", async (_input, init) => {
+  const ollamaService = new OllamaService("http://127.0.0.1:11434", "mock-ollama", async (input, init) => {
+    if (String(input).endsWith("/api/tags")) {
+      return new Response(JSON.stringify({ models: [{ name: "mock-ollama", size: 2_000_000_000 }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
     ollamaCalls += 1;
     const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ role: string; content: string }> };
     receivedOllamaMessages = body.messages;

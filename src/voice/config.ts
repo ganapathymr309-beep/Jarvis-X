@@ -7,11 +7,22 @@ export interface WakeWordDetector {
   stop(): Promise<void>;
 }
 
+export function isLoopbackServiceUrl(value: string, protocols: readonly string[] = ["http:", "https:", "ws:", "wss:"]): boolean {
+  try {
+    const url = new URL(value);
+    return protocols.includes(url.protocol) &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export type VoiceSettings = {
   enabled: boolean;
   wakeWordEnabled: boolean;
   continuousConversation: boolean;
   listeningTimeoutMs: number;
+  wakeSensitivity: number;
   microphoneDeviceId: string;
   autoSpeakVoiceReplies: boolean;
   language: string;
@@ -27,6 +38,7 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   wakeWordEnabled: false,
   continuousConversation: false,
   listeningTimeoutMs: 10000,
+  wakeSensitivity: 0.5,
   microphoneDeviceId: "",
   autoSpeakVoiceReplies: true,
   language: "en-US",
@@ -41,9 +53,6 @@ export function loadVoiceSettings(storageKey: string): VoiceSettings {
   try {
     const stored = JSON.parse(localStorage.getItem(storageKey) || "null") as Partial<VoiceSettings> | null;
     if (!stored) return DEFAULT_VOICE_SETTINGS;
-    const phrase = typeof stored.wakeWord?.phrase === "string"
-      ? stored.wakeWord.phrase.trim().replace(/\s+/g, " ").slice(0, 40)
-      : DEFAULT_VOICE_SETTINGS.wakeWord.phrase;
     return {
       enabled: typeof stored.enabled === "boolean" ? stored.enabled : DEFAULT_VOICE_SETTINGS.enabled,
       wakeWordEnabled: typeof stored.wakeWordEnabled === "boolean" ? stored.wakeWordEnabled : DEFAULT_VOICE_SETTINGS.wakeWordEnabled,
@@ -51,6 +60,9 @@ export function loadVoiceSettings(storageKey: string): VoiceSettings {
       listeningTimeoutMs: typeof stored.listeningTimeoutMs === "number" && stored.listeningTimeoutMs >= 3000 && stored.listeningTimeoutMs <= 60000
         ? stored.listeningTimeoutMs
         : DEFAULT_VOICE_SETTINGS.listeningTimeoutMs,
+      wakeSensitivity: typeof stored.wakeSensitivity === "number" && stored.wakeSensitivity >= 0 && stored.wakeSensitivity <= 1
+        ? stored.wakeSensitivity
+        : DEFAULT_VOICE_SETTINGS.wakeSensitivity,
       microphoneDeviceId: typeof stored.microphoneDeviceId === "string" ? stored.microphoneDeviceId.slice(0, 256) : "",
       autoSpeakVoiceReplies: typeof stored.autoSpeakVoiceReplies === "boolean"
         ? stored.autoSpeakVoiceReplies
@@ -66,7 +78,7 @@ export function loadVoiceSettings(storageKey: string): VoiceSettings {
         ? stored.volume
         : DEFAULT_VOICE_SETTINGS.volume,
       muted: typeof stored.muted === "boolean" ? stored.muted : DEFAULT_VOICE_SETTINGS.muted,
-      wakeWord: { phrase: phrase || DEFAULT_VOICE_SETTINGS.wakeWord.phrase }
+      wakeWord: { phrase: DEFAULT_VOICE_SETTINGS.wakeWord.phrase }
     };
   } catch {
     return DEFAULT_VOICE_SETTINGS;

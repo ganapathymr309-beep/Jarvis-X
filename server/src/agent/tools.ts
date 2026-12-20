@@ -10,7 +10,7 @@ import type { AgentTaskStore } from "./store.js";
 import { assertSafeMemoryContent, memoryKindSchema } from "./memory-store.js";
 import type { MemoryStore } from "./memory-store.js";
 import { renderDocumentPdf, renderResearchPdf } from "./report-renderer.js";
-import { APPLICATION_IDS, executeDesktopAction } from "../desktop-action-engine.js";
+import { executeDesktopAction, getApplicationRegistry } from "../desktop-action-engine.js";
 
 const dataDirectory = resolve(fileURLToPath(new URL("../../../data/", import.meta.url)));
 const artifactDirectory = resolve(dataDirectory, "agent-artifacts");
@@ -75,9 +75,13 @@ const titleContentInput = z.object({
   content: z.string().trim().min(1).max(12000).optional()
 }).strict();
 const searchFilesInput = z.object({
-  query: z.string().trim().min(1).max(160),
+  query: z.string().trim().max(160),
   directoryId: z.string().regex(/^approved-[1-9]\d*$/).optional(),
-  maxResults: z.number().int().min(1).max(20).default(10)
+  extension: z.enum(["pdf", "docx", "xlsx", "pptx", "txt", "py", "js", "ts", "html", "css", "png", "jpg", "jpeg"]).optional(),
+  modifiedAfter: z.string().datetime({ offset: true }).optional(),
+  modifiedBefore: z.string().datetime({ offset: true }).optional(),
+  recentOnly: z.boolean().optional(),
+  maxResults: z.number().int().min(1).max(50).default(10)
 }).strict();
 const readFileInput = z.object({
   fileId: z.string().trim().min(3).max(1024),
@@ -120,10 +124,15 @@ const memorySaveInput = z.object({
   kind: memoryKindSchema.default("context")
 }).strict();
 const readableExtensions = new Set([".txt", ".md", ".markdown", ".csv", ".json", ".yaml", ".yml", ".html", ".htm", ".xml", ".log"]);
+const supportedFileExtensions = new Set([
+  ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".py", ".js", ".ts", ".html", ".css",
+  ".png", ".jpg", ".jpeg", ".md", ".markdown", ".csv", ".json", ".yaml", ".yml", ".htm", ".xml", ".log"
+]);
 const sensitiveSegment = /(?:^|[._-])(?:\.env|secret|secrets|credential|credentials|token|password|private[_-]?key|id_rsa)(?:$|[._-])/i;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_FILE_CHARS = 12_000;
 const MAX_SCANNED_FILES = 2_000;
+const SKIPPED_SEARCH_DIRECTORIES = new Set(["node_modules", "AppData", "__pycache__"]);
 
 export function createAgentToolRegistry(
   ai: AgentAI,
@@ -160,17 +169,36 @@ export function createAgentToolRegistry(
       permissionRequirements: ["Only open applications from the approved Windows application registry."]
     },
     schema: z.object({
-      applicationId: z.enum(APPLICATION_IDS)
+      applicationId: z.string().trim().min(1).max(80).refine((applicationId) =>
+        getApplicationRegistry().some((entry) => entry.id === applicationId)
+      )
     }).strict(),
     retrySafe: true,
     async execute(input) {
       return executeDesktopAction({ action: "open_app", applicationId: input.applicationId });
     },
     async verify(result) {
-      return z.object({
-        succeeded: z.boolean(),
-        message: z.string()
-      }).passthrough().safeParse(result).success;
+      return verifyDesktopActionResult(result);
+    }
+  });
+
+  registry.register({
+    descriptor: {
+      id: "open_file",
+      name: "Open file",
+      description: "Open a supported file returned by File search using its associated Windows application.",
+      inputDescription: '{"fileId":"approved-1:reports/project-report.pdf"}',
+      requiresApproval: false,
+      permissionRequirements: ["Only open regular files within configured approved directories.", "Never execute arbitrary commands or access unapproved paths."]
+    },
+    schema: z.object({ fileId: z.string().trim().min(3).max(1024) }).strict(),
+    retrySafe: true,
+    async execute(input) {
+      const file = await identifyApprovedFile(input.fileId, approvedDirectories, true);
+      return executeDesktopAction({ action: "open_file", filePath: file.path }, approvedDirectories);
+    },
+    async verify(result) {
+      return verifyDesktopActionResult(result);
     }
   });
 
@@ -184,14 +212,16 @@ export function createAgentToolRegistry(
       permissionRequirements: ["Only close applications from the approved Windows application registry.", "Explicit approval is required before closing."]
     },
     schema: z.object({
-      applicationId: z.enum(APPLICATION_IDS)
+      applicationId: z.string().trim().min(1).max(80).refine((applicationId) =>
+        getApplicationRegistry().some((entry) => entry.id === applicationId)
+      )
     }).strict(),
     retrySafe: false,
     async execute(input) {
       return executeDesktopAction({ action: "close_app", applicationId: input.applicationId });
     },
     async verify(result) {
-      return z.object({ succeeded: z.boolean(), message: z.string() }).passthrough().safeParse(result).success;
+      return verifyDesktopActionResult(result);
     }
   });
 
@@ -213,7 +243,7 @@ export function createAgentToolRegistry(
       return executeDesktopAction({ action: "open_url", url: input.url, browserId: input.browserId });
     },
     async verify(result) {
-      return z.object({ succeeded: z.boolean(), message: z.string() }).passthrough().safeParse(result).success;
+      return verifyDesktopActionResult(result);
     }
   });
 
@@ -472,7 +502,7 @@ export function createAgentToolRegistry(
     async verify(result) {
       const parsed = fileSearchOutput.safeParse(result);
       return parsed.success && parsed.data.results.every((item) =>
-        item.fileId.startsWith(`${item.directoryId}:`) && readableExtensions.has(extname(item.name).toLowerCase())
+        item.fileId.startsWith(`${item.directoryId}:`) && supportedFileExtensions.has(extname(item.name).toLowerCase())
       );
     }
   });
@@ -833,6 +863,13 @@ async function verifyArtifact(result: unknown, extension: ".md" | ".pdf", output
 
 type ApprovedRoot = { id: string; path: string };
 
+function verifyDesktopActionResult(result: unknown) {
+  return z.object({
+    succeeded: z.literal(true),
+    message: z.string()
+  }).passthrough().safeParse(result).success;
+}
+
 async function searchApprovedFiles(input: z.output<typeof searchFilesInput>, approvedDirectories: string[]) {
   const roots = await prepareApprovedRoots(approvedDirectories);
   const selectedRoots = input.directoryId ? roots.filter((root) => root.id === input.directoryId) : roots;
@@ -846,12 +883,22 @@ async function searchApprovedFiles(input: z.output<typeof searchFilesInput>, app
     if (depth > 8 || results.length >= input.maxResults || scanLimitReached) return;
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name.startsWith(".") || isSensitiveSegment(entry.name) || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".") || isSensitiveSegment(entry.name)) continue;
       const entryPath = resolve(directory, entry.name);
       if (entry.isDirectory()) {
+        if (SKIPPED_SEARCH_DIRECTORIES.has(entry.name)) continue;
         await visit(entryPath, root, depth + 1);
         if (results.length >= input.maxResults || scanLimitReached) return;
-      } else if (entry.isFile() && readableExtensions.has(extname(entry.name).toLowerCase())) {
+      } else {
+        let isFile = entry.isFile();
+        if (entry.isSymbolicLink()) {
+          try {
+            isFile = (await stat(entryPath)).isFile();
+          } catch {
+            continue;
+          }
+        }
+        if (!isFile || !supportedFileExtensions.has(extname(entry.name).toLowerCase())) continue;
         scannedFiles += 1;
         if (scannedFiles > MAX_SCANNED_FILES) {
           scanLimitReached = true;
@@ -861,6 +908,11 @@ async function searchApprovedFiles(input: z.output<typeof searchFilesInput>, app
         const canonicalFile = await realpath(entryPath);
         ensureInsideRoot(root.path, canonicalFile);
         const metadata = await stat(canonicalFile);
+        const extension = extname(entry.name).toLowerCase();
+        if (input.extension && extension !== `.${input.extension}`) continue;
+        if (input.modifiedAfter && metadata.mtimeMs < Date.parse(input.modifiedAfter)) continue;
+        if (input.modifiedBefore && metadata.mtimeMs > Date.parse(input.modifiedBefore)) continue;
+        if (input.recentOnly && Date.now() - metadata.mtimeMs > 30 * 24 * 60 * 60 * 1000) continue;
         const relativePath = relative(root.path, canonicalFile).split(sep).join("/");
         results.push({
           fileId: `${root.id}:${relativePath}`,
@@ -904,7 +956,7 @@ async function prepareApprovedRoots(directories: string[]): Promise<ApprovedRoot
   return roots;
 }
 
-async function identifyApprovedFile(fileId: string, approvedDirectories: string[]) {
+async function identifyApprovedFile(fileId: string, approvedDirectories: string[], allowOpen = false) {
   const separatorIndex = fileId.indexOf(":");
   if (separatorIndex < 1) throw new Error("File ID is invalid. Search approved directories and use a returned file ID.");
   const directoryId = fileId.slice(0, separatorIndex);
@@ -927,8 +979,12 @@ async function identifyApprovedFile(fileId: string, approvedDirectories: string[
   const metadata = await stat(canonicalFile);
   if (!metadata.isFile()) throw new Error("The requested file is not a regular file.");
   const extension = extname(canonicalFile).toLowerCase();
-  if (!readableExtensions.has(extension)) throw new Error(`Files with the ${extension || "unknown"} extension cannot be read.`);
-  if (metadata.size > MAX_FILE_BYTES) throw new Error("The selected file exceeds the 256 KB reading limit.");
+  if (allowOpen) {
+    if (!supportedFileExtensions.has(extension)) throw new Error(`Files with the ${extension || "unknown"} extension cannot be opened.`);
+  } else {
+    if (!readableExtensions.has(extension)) throw new Error(`Files with the ${extension || "unknown"} extension cannot be read.`);
+    if (metadata.size > MAX_FILE_BYTES) throw new Error("The selected file exceeds the 256 KB reading limit.");
+  }
   return {
     directoryId: root.id,
     relativePath: relative(root.path, canonicalFile).split(sep).join("/"),

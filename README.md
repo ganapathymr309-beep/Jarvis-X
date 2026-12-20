@@ -46,9 +46,17 @@ This is an incremental upgrade of the existing application; the existing routes,
 
 ## AI provider selection
 
-The chat provider picker defaults to **Ollama · local**. Install Ollama, start its local service, and pull the configured model (default `llama3.2:latest`) before chatting. Set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` if your local setup differs. Ollama availability is reported as configured from settings; a request checks whether the service is actually reachable.
+The chat provider picker defaults to **Ollama · local**. Install Ollama, start its local service, and pull the configured model (default `llama3.2:3b`) before chatting. Set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` if your local setup differs. Ollama availability is reported as configured from settings; a request checks whether the service is actually reachable.
 
 Select **Gemini · quota-limited** explicitly to use Gemini. The choice is pinned to each task; JARVIS never silently switches providers during an active task. Switching providers sends the browser's last 20 conversation turns as context, while provider-specific interaction IDs remain separate. Features that require Gemini-only Google Search or URL Context fail clearly with Ollama rather than switching providers.
+
+## Local model intelligence
+
+Open **Offline Intelligence** to inspect live Ollama inventory and `/api/ps` runner status, refresh installed models, view model metadata, and set a default or per-agent model preference. The page also reports the configured model, resource readings, recent model availability, and saved benchmark results. Preferences and model metadata are stored in the local SQLite model-management database under `data/`.
+
+Model downloads require a manual tag entry, an explicit registry/disk/resource preflight, and a separate confirmation. The preflight contacts the Ollama Registry only when requested; a pull is serialized, reports Ollama's streamed progress, and does not fabricate a percentage when Ollama omits byte totals. A download does not load the model. Loading and benchmark actions check current installed/running models and conservative memory estimates; Ollama determines actual CPU/GPU placement. The default `llama3.2:3b` model is protected from removal.
+
+Benchmarks make nine real, sequential local inference requests and store their results. The UI shows job progress, allows cancellation, and compares completed results; benchmark-loaded models are unloaded afterward. Benchmarks consume time, RAM, and VRAM, and reject requests while another model runner is active. Resource figures are system-wide OS readings, not per-process attribution. `nvidia-smi` is required for NVIDIA VRAM telemetry.
 
 ## Configure Gemini
 
@@ -75,7 +83,7 @@ GEMINI_RPD=10
 GEMINI_QUOTA_TIME_ZONE=UTC
 GEMINI_USAGE_DB_PATH=data/gemini-usage.sqlite
 OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=llama3.2:latest
+OLLAMA_MODEL=llama3.2:3b
 FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 CHAT_RATE_LIMIT=20
 JARVIS_APPROVED_DIRS=
@@ -115,14 +123,80 @@ Vite runs on port `5173` and proxies `/api` to the backend at `127.0.0.1:3000`. 
 
 - The microphone button uses the browser's Speech Recognition API when available. Grant microphone permission and use a supported browser; speech recognition may also depend on a browser-provided online service. Recognition errors and an empty/no-speech result are surfaced in the chat, and typed messages remain available.
 - Successful microphone requests are transcribed and sent through the same `/api/agent/tasks` workflow as typed messages. By default, completed replies to voice requests are spoken automatically; use Settings to disable this, select a speech language or installed browser voice, and preview or stop speech.
-- Voice preferences are stored in this browser. Optional wake-phrase listening uses the browser's Speech Recognition implementation and detects the configured phrase locally in recognized text. Wake detection does not send text or audio to Ollama/AI generation. Browser implementations may use an online recognition service, so this is not guaranteed to be offline or private; continuous listening stops while the tab is hidden.
-- Speech settings include voice selection, speed, volume, mute, continuous conversation, microphone selection, listening timeout, and wake-phrase enablement.
+- Voice preferences are stored in this browser. Continuous wake listening is opt-in in Settings and uses the local openWakeWord service over a loopback WebSocket after a successful health check and microphone permission grant. Browser-based continuous wake recognition is disabled.
+- Speech settings include voice selection, speed, volume, mute, continuous conversation, microphone selection, listening timeout, wake sensitivity, and the fixed `Hey JARVIS` wake phrase.
 - Text-to-speech uses browser speech synthesis. If unavailable, the response remains readable and the interface reports the playback failure.
-- Voice environment defaults are `VOICE_WAKE_ENGINE=browser`, `VOICE_RECOGNITION_MODE=browser`, and `VOICE_RECOGNITION_FALLBACK=manual`. `VOICE_WAKE_ENGINE=local` is reserved for a separately implemented local wake service; setting a URL does not itself provide an offline wake-word model.
-- Unsupported browser recognition can use the local Whisper fallback configured by `VITE_VOICE_WHISPER_URL`; if unavailable, typed-message/manual input remains the fallback.
+- The local wake path requires `VITE_VOICE_WAKE_ENGINE=local`, loopback `VITE_VOICE_LOCAL_WAKE_URL`, and a running `npm run voice:local` service with its wake and transcription models ready. Local transcription uses the existing faster-whisper service, not Whisper.cpp; spoken replies still use browser speech synthesis, not Piper.
+- Configured local wake and transcription endpoints are restricted to loopback addresses. Manual browser Speech Recognition remains a browser-service fallback and may use the network; use the local wake configuration for local transcription.
+- Browser tabs pause wake listening while hidden. The Electron desktop runtime keeps the renderer alive while minimized and uses a system tray; it also supports explicit Windows startup opt-in.
 - Offline/local wake hardware-device matrices and end-to-end sensitive-command/security tests require manual verification and must not be reported as complete solely from configuration.
 - Run `npm run voice:download`, then `npm run voice:local` for the local openWakeWord/Faster-Whisper service. See [VOICE_VERIFICATION.md](VOICE_VERIFICATION.md) for the browser/hardware and security test matrix.
 - A full voice-to-agent test requires microphone permission, a browser with Speech Recognition support, and a running Ollama service or an explicitly selected Gemini provider.
+
+## Windows desktop runtime
+
+- `npm run build` compiles the Electron main/preload files into `dist-electron/` and builds the React renderer into `dist/`.
+- Run `npm run desktop` after a successful build to launch the secure Electron shell. The renderer has context isolation, Node integration disabled, and a sandbox; trusted main-process IPC is the only desktop bridge.
+- The tray provides open, start/pause/resume voice, camera enable/disable, microphone/camera status, and Exit controls. Closing the window hides JARVIS to the tray when background mode is enabled; Exit terminates the process.
+- The tray also provides microphone enable/disable, wake-word status, and a Show system status action. A single tray-icon click restores JARVIS.
+- Only one JARVIS instance is allowed. A second launch restores the existing window instead of creating another one.
+- System Permissions is a dedicated navigation section. It reports real desktop, microphone, wake, camera, application, filesystem, Chrome, background, and startup status.
+- Desktop application launch uses validated application IDs. Folder and file access is restricted to the default Desktop/Documents/Downloads/Pictures/Videos roots plus explicitly approved folders.
+- Applications has a dedicated allowlist UI. Built-in applications are detected from Windows executable locations/PATH. Custom applications require an absolute executable path selected by the user and can be edited or removed.
+- Voice commands such as "Open Calculator", "Launch Chrome", "Start Visual Studio Code", and "Open Task Manager" route through the existing agent pipeline and the same allowlist registry.
+- File search returns metadata only. Opening a file uses the associated Windows application. Private file contents are not uploaded by the file-search service.
+- Files is a dedicated desktop section with approved-folder selection, filename/type/date filters, cancellable asynchronous search, open-file, and open-containing-folder actions.
+- Desktop file search crosses a validated preload-to-main IPC bridge and uses the existing asynchronous approved-folder scanner. It searches only the current Windows user's Desktop/Documents/Downloads/Pictures/Videos plus user-approved folders; it does not expose filesystem APIs or send file contents to the renderer or AI.
+- Search cancellation aborts the active scanner, and the local HTTP file-search route remains behind the personal-access PIN lock when configured.
+- File search skips hidden/sensitive paths, `node_modules`, `.git`, `.venv`, `AppData`, and `__pycache__`. Symlinked files are allowed only when their canonical target remains inside an approved root.
+- Opening PDF/DOCX/XLSX/PPTX/TXT/images uses the associated Windows application. Python files open in VS Code when available; otherwise the associated application is used.
+- Chrome automation uses Playwright Core with the installed Chrome executable and a dedicated persistent profile. It can open URLs, read the active page, and search Google. Google anti-bot/security pages are reported as blocked; JARVIS does not bypass them.
+- Startup registration and background mode are explicit user-controlled settings.
+- `npm run test:desktop` tests the compiled preload bridge, IPC request validation, real temporary-folder metadata, error propagation, approved-root enforcement, and cancellation. `npm run test:all` runs it with the build, API, agent, and frontend suites; `npm run lint` runs the repository TypeScript checks.
+
+For a clean Windows desktop run:
+
+```powershell
+npm install
+npm run build
+npm run desktop
+```
+
+Tray verification:
+
+1. Launch `npm run desktop`.
+2. Close the JARVIS window with the X button. The process should remain active and the window should disappear into the tray.
+3. Click the JARVIS tray icon once to restore the window.
+4. Open the tray menu and verify microphone, camera, and wake-word status labels.
+5. Use Pause voice recognition, Resume voice recognition, Enable microphone, and Disable microphone. Verify the corresponding live UI and device status changes.
+6. Use Enable camera and Disable camera. Verify the real camera preview starts/stops.
+7. Use Show system status. The window should restore to the System Permissions section.
+8. Launch `npm run desktop` again while JARVIS is running. A second window must not appear.
+9. Use Exit JARVIS. Electron, the backend child process, browser automation, and the tray icon should terminate.
+
+Application launcher verification:
+
+1. Open **Applications** in JARVIS.
+2. Confirm Chrome, VS Code, Calculator, Notepad, File Explorer, Task Manager, Windows Settings, Command Prompt, and Paint show detected/not-detected status.
+3. Click Launch for each detected application and verify the real Windows window/process appears.
+4. Say "Open Calculator", "Launch Chrome", "Start Visual Studio Code", or "Open Task Manager" after the wake phrase and verify the existing agent pipeline launches the requested application.
+5. Select Add application, choose a Windows `.exe`, set a display name and ID, and verify it appears in the registry.
+6. Edit the display name/path, test it, and remove it.
+7. Mark an application as requiring elevation and confirm the Windows confirmation prompt before adding/changing it.
+
+File access verification:
+
+1. Open **Files**.
+2. Select Desktop, Downloads, or Documents.
+3. Search by partial filename and extension, such as `report` + `PDF`.
+4. Change the modified-date filter and verify only matching files appear.
+5. Open a PDF, DOCX, and Python file and verify the associated application/window.
+6. Use Open containing folder for a result.
+7. Start a large search and use Cancel search.
+8. Try a missing filename and an inaccessible/unapproved path; verify the UI reports an error rather than returning fake results.
+9. Say "Find Campus Care", "Find Python files on Desktop", or "Show recent PDFs in Downloads" after the wake phrase and verify the existing agent file-search pipeline.
+
+The Windows microphone and camera permission prompts are controlled by Windows and Chromium. The local wake service must be started separately with `npm run voice:local` after configuring the loopback wake/transcription URLs. No large speech model is downloaded automatically. Tray, microphone, camera, wake-word, and native application behavior still require manual validation on the target Windows hardware.
 
 ## Provider and conversation behavior
 
@@ -141,6 +215,7 @@ The selected provider is persisted with each agent task. Greetings and simple co
 - The server checks the content type and image signature and applies a per-minute request limit. The current provider selection determines whether the image is sent to local Ollama or the official `@google/genai` Interactions API using `GEMINI_VISION_MODEL`.
 - Images are not written to JARVIS storage. With Gemini selected, Google API terms and retention apply; with Ollama selected, processing is sent to the configured local service. Analysis distinguishes visible details from likely explanations and does not claim to change files or operate the computer.
 - Gemini image requests reserve the full local TPM budget conservatively because image token usage is model-dependent. Local Ollama requests do not consume Gemini quota.
+- Camera capture is opt-in in Settings. The UI enumerates cameras, displays a real preview, releases tracks when disabled, and reports permission/device conflicts. MediaPipe gesture recognition is enabled separately and downloads its hand model only when gesture mode is turned on.
 
 ## Persistent memory
 
@@ -163,7 +238,7 @@ The selected provider is persisted with each agent task. Greetings and simple co
 - Task records and reminders are persisted in `data/agent-personal-data.json`, scoped to the current browser session ID. Reminders appear in the dashboard and are marked due by the backend, but this build does not send push notifications or run an OS-level alarm.
 - Productivity tasks support low, normal, high, or urgent priority and optional ISO 8601 deadlines. These fields are persisted and surfaced in Task Manager.
 - The Memory Agent searches approved SQLite memories and completed task conversations for the current browser session using keyword matching. A memory write pauses for explicit approval and credential-like content is rejected. Clearing browser chat history does not delete backend memories. This is not semantic search and does not search arbitrary raw browser history.
-- The System Agent is deliberately limited to approved-directory file search/read and read-only server time. It does not control the desktop, execute shell commands, or operate other applications.
+- The System Agent can use approved-directory file search/read and read-only server time. Desktop application launch and website opening are handled by the separate allowlisted Windows action registry.
 - The tool execution history panel shows recorded operation status, result, timestamp, and errors. Multi-step plans can pass a prior result to a later step with a constrained reference such as `{{step-1.result.results.0.fileId}}`; unresolved or invalid references fail the task visibly.
 - Task state is persisted in `data/agent-tasks.json`. It is scoped by a client-provided browser session ID, not user authentication; this is suitable for the hackathon demo, not a multi-user production deployment. Active tasks interrupted by a server restart are marked failed to avoid replaying side effects.
 - Agent tasks use the selected provider; Gemini interactions continue through provider-specific interaction IDs, while Ollama receives the conversation history explicitly. A final response is generated from recorded tool results; output from the model is not treated as proof that a tool succeeded.
@@ -197,6 +272,14 @@ All routes are served by the Express API (default `http://127.0.0.1:3000`) and a
 | Method and path | Request | Result |
 | --- | --- | --- |
 | `GET /api/status?sessionId=...` | Session query parameter | Backend/provider/memory status, Gemini quota usage, session tasks, reminders, memories, approvals, tool history, and agent assignments. |
+| `GET /api/ollama/models` | No request body | Live installed inventory, loaded runners, model preferences, saved benchmark results, and previously seen unavailable models. |
+| `POST /api/ollama/models/preflight` | JSON: `model` | On-demand registry size estimate and current disk/RAM/VRAM checks; does not download. |
+| `POST /api/ollama/models/pull` | JSON: `model`, `confirmedEstimateBytes`, `confirmed: true` | Starts a serialized, explicitly confirmed Ollama pull and returns a job ID; poll `GET /api/ollama/models/pull/:jobId` for actual streamed progress and final status. |
+| `POST /api/ollama/preferences` | JSON: default model, auto-routing, keep-alive, and role assignments | Saves local routing preferences after checking that the default is installed. |
+| `GET /api/ollama/models/:model/info` | Encoded model tag | Ollama model details. |
+| `POST /api/ollama/models/:model/{load,unload,delete}` | No request body | Explicit lifecycle operation; removal protects the configured default and loaded models. |
+| `POST /api/ollama/models/:model/benchmark` | JSON: `confirmed: true` | Starts a nine-test, sequential genuine local benchmark after resource checks; unloads models it loads. |
+| `GET /api/ollama/benchmarks/:jobId` / `POST /api/ollama/benchmarks/:jobId/cancel` | Job ID | Polls real progress/results or cancels an active benchmark. |
 | `POST /api/chat` | JSON: `sessionId`, non-empty `message`, optional `provider`, `previousInteractionId`, and `conversationHistory` | Selected provider's `reply`, `interactionId`, provider, and model. Omitted provider defaults to Ollama. Limited by `CHAT_RATE_LIMIT` per minute (default 20 per IP). |
 | `POST /api/agent/tasks` | JSON: `sessionId`, non-empty `message`, optional `provider`, `conversationHistory`, `previousInteractionId`, and UUID `requestId` | `202` with the persisted task; reusing a request ID for the same session/message/provider returns the existing task. Planning and execution continue asynchronously. Limited to at most 10 starts per minute per IP. |
 | `GET /api/agent/tasks?sessionId=...` | Session query parameter | Up to 20 session-scoped task records. |
@@ -219,10 +302,14 @@ All routes are served by the Express API (default `http://127.0.0.1:3000`) and a
 - `FRONTEND_ORIGINS` is a browser CORS control, not authentication. Run the app only on a trusted machine/network; add authenticated user sessions, CSRF protections, and per-user storage isolation before deployment.
 - Credential detection in memory is pattern-based and cannot guarantee detection of every secret. Explicit consent does not make secrets safe to store.
 - Gemini conversation, vision, and grounded web research require a valid key and model access. Live grounded research additionally requires the configured model to support Google Search and URL Context.
-- Speech recognition depends on browser support, microphone permission, and the browser's recognition service/network. Speech synthesis uses installed browser voices. Wake phrase detection is not implemented.
+- Manual browser speech recognition can depend on its recognition service/network; local transcription requires the separately running faster-whisper service. Browser speech synthesis uses installed voices. Piper TTS and Whisper.cpp are not implemented.
+- Continuous local wake requires an explicitly enabled local service and microphone permission. Browser tabs pause wake listening while hidden; Electron keeps the renderer alive while minimized, but wake-word hardware behavior requires manual Windows validation.
+- Electron tray/background operation and camera preview/optional MediaPipe hand tracking are implemented. They remain off until explicitly enabled, and actual microphone, camera, and tray-device behavior requires manual Windows validation.
 - Reminders are persisted records, not OS alarms or push notifications. The agent runs steps serially and does not provide arbitrary desktop control or shell execution. Mission controls cannot interrupt an already-running tool call; cancellation completes at the next safe step boundary.
 - File access is restricted to configured approved directories, but approval and local filesystem access should still be treated as sensitive. Generated artifacts and application data are stored locally under `data/`.
 - Memory search is keyword-based rather than semantic. Memory, task, and reminder ownership is scoped by a client-provided session ID, not an authenticated user.
+- Model inventory and routing use live Ollama responses, but registry preflight requires internet access and only runs on request. Automatic internet connectivity detection/provider switching and local vector/document retrieval are not implemented. Embedding inventory is informational.
+- Offline Intelligence reports installed Ollama models and available local metrics. Vector/document indexing and embedding retrieval are not configured; model inventory alone does not provide RAG. Network interfaces do not establish Internet connectivity, and automatic connectivity-based provider switching is not implemented. NVIDIA VRAM is reported only when `nvidia-smi` is available. The configured Ollama default remains `llama3.2:3b`.
 - Node 22's built-in SQLite module may emit an experimental-feature warning. Back up `data/` independently if its contents matter.
 
 ## Hackathon demonstration workflow
@@ -243,5 +330,6 @@ JARVIS X UI pass: production build passed. Browser checks exercised all eight ex
 The audit fixed two integration defects: the approval endpoint rejected the session ID required by the frontend, and a Vite port fallback caused proxied write requests to fail CORS. Both have regression/browser verification. The API and frontend now bind to loopback by default.
 
 Browser smoke checks verified all eight navigation destinations, backend connectivity through the loopback proxy including a fallback port, responsive layout at a 375 px viewport without horizontal overflow, image preview and missing-key error handling, memory create/search/edit/delete, typed fallback error handling, and browser speech-synthesis start/stop controls. The browser's microphone permission was available, but its Speech Recognition service returned a network error; successful transcription and a spoken AI answer were therefore not verified in this environment. No live Gemini conversation, vision analysis, or web research was claimed.
-#   J a r v i s - X  
+#   J a r v i s - X 
+ 
  

@@ -33,6 +33,56 @@ test("OpenRouter health checks verify endpoint access and selected model availab
   assert.ok(requests.every((request) => request.endsWith(":Bearer test-key")));
 });
 
+test("OpenRouter verification checks model access and performs one bounded real completion", async () => {
+  const requests: Array<{ url: string; authorization: string; body?: Record<string, unknown> }> = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    requests.push({
+      url,
+      authorization: new Headers(init?.headers).get("authorization") ?? "",
+      ...(init?.body ? { body: JSON.parse(String(init.body)) as Record<string, unknown> } : {})
+    });
+    if (url.endsWith("/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "test/model" }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: "JARVIS connection verified." } }],
+      usage: { prompt_tokens: 7, completion_tokens: 4, total_tokens: 11 }
+    }), { status: 200 });
+  }) as typeof fetch;
+  const service = new OpenRouterService("test-key", "test/model", "test/vision", "https://openrouter.ai/api/v1", fetchImpl);
+
+  const result = await service.verifyConnection();
+
+  assert.equal(result.status, "Connected");
+  assert.equal(result.modelAvailable, true);
+  assert.equal(result.modelCount, 1);
+  assert.deepEqual(result.tokenUsage, { promptTokens: 7, completionTokens: 4, totalTokens: 11 });
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every((request) => request.authorization === "Bearer test-key"));
+  assert.equal(requests[1]?.body?.max_tokens, 16);
+});
+
+test("OpenRouter verification reports credential, quota, and rate-limit failures without exposing credentials", async () => {
+  for (const [statusCode, expectedStatus] of [[401, "Invalid credentials"], [402, "Quota exhausted"], [429, "Rate limited"]] as const) {
+    const fetchImpl = (async () => new Response("{}", { status: statusCode })) as typeof fetch;
+    const service = new OpenRouterService("secret-test-key", "test/model", "test/vision", "https://openrouter.ai/api/v1", fetchImpl);
+    const result = await service.verifyConnection();
+    assert.equal(result.status, expectedStatus);
+    assert.equal(JSON.stringify(result).includes("secret-test-key"), false);
+  }
+});
+
+test("OpenRouter verification reports unlisted models and network timeouts", async () => {
+  const modelsOnly = (async () => new Response(JSON.stringify({ data: [{ id: "different/model" }] }), { status: 200 })) as typeof fetch;
+  const unavailable = await new OpenRouterService("test-key", "test/model", "test/vision", "https://openrouter.ai/api/v1", modelsOnly).verifyConnection();
+  assert.equal(unavailable.status, "Model unavailable");
+
+  const timeoutFetch = (async () => { throw new DOMException("Timed out.", "TimeoutError"); }) as typeof fetch;
+  const timedOut = await new OpenRouterService("test-key", "test/model", "test/vision", "https://openrouter.ai/api/v1", timeoutFetch).verifyConnection();
+  assert.equal(timedOut.status, "Connection timeout");
+});
+
 test("provider manager falls back once and prevents duplicate provider attempts", async () => {
   const ollama = { model: "llama", configured: true, generateReply: async () => { throw new Error("ollama failed"); } } as any;
   const openrouter = { model: "test/model", configured: true, generateReply: async () => ({ reply: "fallback", interactionId: "1" }) } as any;

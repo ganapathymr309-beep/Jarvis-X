@@ -1,9 +1,16 @@
-export type ChatStreamEvent = { chunk?: string; done?: boolean; provider?: string };
+export type ChatStreamEvent = {
+  chunk?: string;
+  done?: boolean;
+  provider?: string;
+  model?: string;
+  modelRouting?: { mode?: string; reason?: string; role?: string };
+};
 
 export async function readChatEventStream(
   body: ReadableStream<Uint8Array>,
   onChunk: (chunk: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onComplete?: (event: ChatStreamEvent) => void
 ) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -25,6 +32,7 @@ export async function readChatEventStream(
           .join("");
         if (!data) continue;
         const payload = JSON.parse(data) as ChatStreamEvent;
+        if (payload.done) onComplete?.(payload);
         if (typeof payload.chunk === "string") {
           fullReply += payload.chunk;
           onChunk(payload.chunk);

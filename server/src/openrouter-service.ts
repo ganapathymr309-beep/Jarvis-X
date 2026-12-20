@@ -4,7 +4,11 @@ import { AIProviderError, type AIProvider } from "./ai-provider.js";
 export type { AIProvider };
 export { AIProviderError };
 
-export type OpenRouterReply = { reply: string; interactionId: string };
+export type OpenRouterReply = {
+  reply: string;
+  interactionId: string;
+  tokenUsage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+};
 
 type FetchLike = typeof fetch;
 
@@ -13,6 +17,7 @@ type CompletionChoice = {
   finishReason?: string;
   toolCalls: unknown[];
   refusal: boolean;
+  tokenUsage?: OpenRouterReply["tokenUsage"];
 };
 
 type CompletionOptions = {
@@ -77,7 +82,7 @@ export class OpenRouterService implements AIProvider, AgentAI {
 
   private async request(
     messages: Array<{ role: string; content: unknown }>,
-    options: { stream?: boolean; model?: string; tools?: unknown[]; tool_choice?: unknown; response_format?: unknown } = {},
+    options: { stream?: boolean; model?: string; tools?: unknown[]; tool_choice?: unknown; response_format?: unknown; max_tokens?: number; temperature?: number } = {},
     timeoutMs = 120_000
   ): Promise<Response> {
     if (!this.apiKey) throw new AIProviderError("OPENROUTER_NOT_CONFIGURED", "OpenRouter is not configured. Set OPENROUTER_API_KEY.", 503);
@@ -93,7 +98,9 @@ export class OpenRouterService implements AIProvider, AgentAI {
           stream: options.stream ?? false,
           ...(options.tools ? { tools: options.tools } : {}),
           ...(options.tool_choice ? { tool_choice: options.tool_choice } : {}),
-          ...(options.response_format ? { response_format: options.response_format } : {})
+          ...(options.response_format ? { response_format: options.response_format } : {}),
+          ...(options.max_tokens !== undefined ? { max_tokens: options.max_tokens } : {}),
+          ...(options.temperature !== undefined ? { temperature: options.temperature } : {})
         }),
         signal: controller.signal
       });
@@ -145,6 +152,12 @@ export class OpenRouterService implements AIProvider, AgentAI {
     );
     const finishReason = typeof firstChoice?.finish_reason === "string" ? firstChoice.finish_reason : undefined;
     const refusal = Boolean(message?.refusal);
+    const rawUsage = isRecord(payload) && isRecord(payload.usage) ? payload.usage : undefined;
+    const tokenUsage = rawUsage ? {
+      ...(typeof rawUsage.prompt_tokens === "number" ? { promptTokens: rawUsage.prompt_tokens } : {}),
+      ...(typeof rawUsage.completion_tokens === "number" ? { completionTokens: rawUsage.completion_tokens } : {}),
+      ...(typeof rawUsage.total_tokens === "number" ? { totalTokens: rawUsage.total_tokens } : {})
+    } : undefined;
     if (options.logPlannerMetadata) {
       console.info("[openrouter] Planner response received", {
         model: this.model,
@@ -162,7 +175,7 @@ export class OpenRouterService implements AIProvider, AgentAI {
     if (!content && !options.allowEmpty) {
       throw new AIProviderError("OPENROUTER_INVALID_RESPONSE", "OpenRouter returned an unreadable response.", 502);
     }
-    return { content, finishReason, toolCalls, refusal };
+    return { content, finishReason, toolCalls, refusal, ...(tokenUsage ? { tokenUsage } : {}) };
   }
 
   private async getModelParameters(): Promise<Set<string>> {
@@ -251,14 +264,95 @@ export class OpenRouterService implements AIProvider, AgentAI {
     return (await this.parseCompletion(response)).content;
   }
 
+  async verifyConnection() {
+    const disconnected = {
+      provider: "openrouter" as const,
+      status: "Disconnected",
+      model: this.model,
+      modelAvailable: false
+    };
+    if (!this.apiKey) return { ...disconnected, errorCode: "OPENROUTER_NOT_CONFIGURED", message: "OpenRouter API key is not configured." };
+    const startedAt = Date.now();
+    try {
+      const modelsResponse = await this.fetchImpl(`${this.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!modelsResponse.ok) {
+        const status = modelsResponse.status === 401 ? "Invalid credentials"
+          : modelsResponse.status === 402 ? "Quota exhausted"
+          : modelsResponse.status === 429 ? "Rate limited"
+          : "Disconnected";
+        const code = modelsResponse.status === 401 ? "OPENROUTER_AUTH_FAILED"
+          : modelsResponse.status === 402 ? "OPENROUTER_INSUFFICIENT_CREDIT"
+          : modelsResponse.status === 429 ? "OPENROUTER_RATE_LIMITED"
+          : "OPENROUTER_ENDPOINT_UNAVAILABLE";
+        return { ...disconnected, status, errorCode: code, message: `OpenRouter model verification returned HTTP ${modelsResponse.status}.`, latencyMs: Date.now() - startedAt };
+      }
+      const modelPayload: unknown = await modelsResponse.json().catch(() => undefined);
+      if (!isRecord(modelPayload) || !Array.isArray(modelPayload.data)) {
+        return { ...disconnected, status: "Disconnected", errorCode: "OPENROUTER_INVALID_MODEL_LIST", message: "OpenRouter returned an invalid model list.", latencyMs: Date.now() - startedAt };
+      }
+      const availableModels = modelPayload.data.flatMap((item) =>
+        isRecord(item) && typeof item.id === "string" ? [item.id] : []
+      );
+      if (!availableModels.includes(this.model)) {
+        return {
+          ...disconnected,
+          status: "Model unavailable",
+          modelCount: availableModels.length,
+          errorCode: "OPENROUTER_MODEL_UNAVAILABLE",
+          message: `The selected OpenRouter model "${this.model}" is not listed as available.`,
+          latencyMs: Date.now() - startedAt
+        };
+      }
+      const completionStartedAt = Date.now();
+      const completion = await this.parseCompletion(await this.request(
+        [{ role: "user", content: "Reply with exactly: JARVIS connection verified." }],
+        { max_tokens: 16, temperature: 0 },
+        15000
+      ));
+      return {
+        provider: "openrouter" as const,
+        status: "Connected",
+        model: this.model,
+        modelAvailable: true,
+        modelCount: availableModels.length,
+        latencyMs: Date.now() - completionStartedAt,
+        totalVerificationMs: Date.now() - startedAt,
+        ...(completion.tokenUsage ? { tokenUsage: completion.tokenUsage } : {}),
+        reply: completion.content.slice(0, 100)
+      };
+    } catch (error) {
+      const code = error instanceof AIProviderError ? error.code
+        : error instanceof Error && error.name === "TimeoutError" ? "OPENROUTER_TIMEOUT"
+          : "OPENROUTER_NETWORK_ERROR";
+      const status = code === "OPENROUTER_AUTH_FAILED" ? "Invalid credentials"
+        : code === "OPENROUTER_INSUFFICIENT_CREDIT" ? "Quota exhausted"
+        : code === "OPENROUTER_RATE_LIMITED" ? "Rate limited"
+        : code === "OPENROUTER_TIMEOUT" ? "Connection timeout"
+        : "Disconnected";
+      const message = status === "Invalid credentials" ? "OpenRouter rejected the configured API key."
+        : status === "Quota exhausted" ? "OpenRouter reports insufficient quota or credit."
+        : status === "Rate limited" ? "OpenRouter is rate limiting verification requests."
+        : status === "Connection timeout" ? "OpenRouter verification timed out."
+        : "OpenRouter could not be reached or returned an invalid response.";
+      return { ...disconnected, status, errorCode: code, message, latencyMs: Date.now() - startedAt };
+    }
+  }
+
   async generateReply(message: string, _previousInteractionId?: string, _requestScope?: string, conversationHistory: ConversationMessage[] = []): Promise<OpenRouterReply> {
     const messages = [
       { role: "system", content: "You are JARVIS, a professional, calm, concise personal AI assistant." },
       ...conversationHistory.map((item) => ({ role: item.role, content: item.content })),
       { role: "user", content: message }
     ];
-    const reply = await this.parseResponse(await this.request(messages));
-    return { reply, interactionId: `openrouter-${Date.now()}` };
+    const completion = await this.parseCompletion(await this.request(messages));
+    return {
+      reply: completion.content,
+      interactionId: `openrouter-${Date.now()}`,
+      ...(completion.tokenUsage ? { tokenUsage: completion.tokenUsage } : {})
+    };
   }
 
   async streamReply(message: string, onChunk: (chunk: string) => void, _previousInteractionId?: string, _requestScope?: string, conversationHistory: ConversationMessage[] = [], signal?: AbortSignal): Promise<OpenRouterReply> {

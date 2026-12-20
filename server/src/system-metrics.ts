@@ -1,4 +1,5 @@
 import os from "node:os";
+import { parse, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -92,12 +93,45 @@ if ($ok) {
   }
 }
 
+async function nvidiaGpu() {
+  try {
+    const { stdout } = await execFileAsync("nvidia-smi", [
+      "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+      "--format=csv,noheader,nounits"
+    ], { windowsHide: true, timeout: 3000 });
+    const line = stdout.trim().split(/\r?\n/)[0];
+    if (!line) return null;
+    const [name, usedMiB, totalMiB, utilization] = line.split(",").map((part) => part.trim());
+    const used = Number(usedMiB);
+    const total = Number(totalMiB);
+    const computePercent = Number(utilization);
+    if (!name || !Number.isFinite(used) || !Number.isFinite(total) || used < 0 || total <= 0) return null;
+    return {
+      name,
+      usedBytes: Math.round(used * 1024 * 1024),
+      totalBytes: Math.round(total * 1024 * 1024),
+      usagePercent: Number(((used / total) * 100).toFixed(1)),
+      computePercent: Number.isFinite(computePercent) && computePercent >= 0 && computePercent <= 100
+        ? computePercent
+        : null
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function getSystemMetrics() {
   const totalMemory = os.totalmem();
   const freeMemory = os.freemem();
   const disks = await windowsDisk();
   const primaryDisk = disks?.[0];
+  const configuredModelDirectory = process.env.OLLAMA_MODELS?.trim();
+  const defaultModelDirectory = resolve(os.homedir(), ".ollama", "models");
+  const modelDirectory = configuredModelDirectory || defaultModelDirectory;
+  const modelDrive = process.platform === "win32" ? parse(resolve(modelDirectory)).root.toUpperCase() : "";
+  const modelDisk = disks?.find((disk) => disk.drive.toUpperCase() === modelDrive);
   const battery = await windowsBattery();
+  const gpu = await nvidiaGpu();
   const interfaces = Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) =>
     (addresses ?? []).filter((address) => !address.internal).map((address) => ({
       name,
@@ -128,7 +162,14 @@ export async function getSystemMetrics() {
       totalBytes: primaryDisk.totalBytes,
       usagePercent: primaryDisk.totalBytes > 0 ? Number(((((primaryDisk.totalBytes - primaryDisk.freeBytes) / primaryDisk.totalBytes) * 100)).toFixed(1)) : 0
     } : null,
+    modelStorage: modelDisk ? {
+      drive: modelDisk.drive,
+      freeBytes: modelDisk.freeBytes,
+      totalBytes: modelDisk.totalBytes,
+      source: configuredModelDirectory ? "OLLAMA_MODELS environment variable" : "default user Ollama model directory"
+    } : null,
     battery,
+    gpu,
     network: interfaces,
     uptimeSeconds: Math.round(os.uptime())
   };
